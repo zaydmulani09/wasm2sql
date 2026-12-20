@@ -86,6 +86,28 @@ def dispatch(name, entries, lo, hi):
         split, dispatch(name, entries[:mid], lo, split), dispatch(name, entries[mid:], split, hi))
 
 
+def sqlite_groups(cols, per, nseg):
+    size = max(8, -(-nseg // 400))
+    bycol = {col: dict(per.get(col, [])) for col in cols}
+    groups = []
+    for lo in range(0, nseg, size):
+        hi = min(nseg, lo + size)
+        exprs = []
+        for col in cols:
+            if col == "n":
+                exprs.append("n + 1")
+                continue
+            arms = [(k, bycol[col][k]) for k in range(lo, hi) if k in bycol[col]]
+            if not arms:
+                exprs.append(col)
+            elif len(arms) == hi - lo == 1:
+                exprs.append(arms[0][1])
+            else:
+                exprs.append("CASE pc %s ELSE %s END" % (" ".join("WHEN %d THEN %s" % a for a in arms), col))
+        groups.append((lo, hi, exprs))
+    return groups
+
+
 def columns(c):
     cols = ["pc", "n", "cs", "m", "ml"]
     if not c.ms_const:
@@ -120,15 +142,19 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
         for k, v in s.cols.items():
             per.setdefault(k, []).append((s.id, v.sql if v.blob else c.cval(v)))
     nseg = len(c.segs)
-    step = []
-    for col in cols:
-        if col == "n":
-            step.append("n + 1")
-            continue
-        e = dispatch(col, sorted(per.get(col, [])), 0, nseg)
-        if d.name != "sqlite" and col not in ("m", "o", "cs"):
-            e = "CAST(%s AS BIGINT)" % e
-        step.append(e)
+    if d.name == "sqlite":
+        groups = sqlite_groups(cols, per, nseg)
+        step = None
+    else:
+        step = []
+        for col in cols:
+            if col == "n":
+                step.append("n + 1")
+                continue
+            e = dispatch(col, sorted(per.get(col, [])), 0, nseg)
+            if col not in ("m", "o", "cs"):
+                e = "CAST(%s AS BIGINT)" % e
+            step.append(e)
     img = init_image(c)
     rev = bytes(reversed(img))
     nparams = len(c.target.params)
@@ -185,9 +211,8 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
             elif col != "cs":
                 v = "CAST(%s AS BIGINT)" % v
         ivals.append(v)
-    where = "pc >= 0"
-    if max_steps:
-        where += " AND n < %d" % max_steps
+    extra = " AND n < %d" % max_steps if max_steps else ""
+    where = "pc >= 0" + extra
     key = "w2s_k, " if d.name == "duckdb" or batch is not None else ""
     head = "WITH RECURSIVE s(%s%s)" % (key, ", ".join(cols))
     if d.name == "duckdb":
@@ -202,8 +227,13 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
             rows.append("SELECT %d AS w2s_k%s" % (j, "".join(", %s AS a%d" % (arg_sql(c, i, v), i) for i, v in enumerate(a))))
         src = "\nFROM (%s) w2s_v" % " UNION ALL ".join(rows)
         k0 = "w2s_v.w2s_k, "
-    body = "%s AS (\nSELECT %s%s%s\nUNION ALL\nSELECT %s%s\nFROM s WHERE %s\n)" % (
-        head, k0 if key else "", ",\n".join(ivals), src, "w2s_k, " if key else "", ",\n".join(step), where)
+    if step is not None:
+        rec = "SELECT %s%s\nFROM s WHERE %s" % ("w2s_k, " if key else "", ",\n".join(step), where)
+    else:
+        rec = "\nUNION ALL\n".join("SELECT %s%s\nFROM s WHERE pc >= %d AND pc < %d%s" % (
+            "w2s_k, " if key else "", ",\n".join(g), lo, hi, extra) for lo, hi, g in groups)
+    body = "%s AS (\nSELECT %s%s%s\nUNION ALL\n%s\n)" % (
+        head, k0 if key else "", ",\n".join(ivals), src, rec)
     res = c.target.results
     outs = []
     for i, t in enumerate(res):

@@ -81,8 +81,12 @@ class State:
         return s
 
 
+PDMAX = {"sqlite": 22, "postgres": 400, "duckdb": 150}
+
+
 class Options:
-    def __init__(self, tmax=6000, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None):
+    def __init__(self, tmax=6000, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None):
+        self.pdmax = pdmax
         self.tmax = tmax
         self.dmax = dmax
         self.hmax = hmax
@@ -144,6 +148,7 @@ class Compiler:
         if self.opts.max_pages is not None:
             self.max_pages = min(self.max_pages, self.opts.max_pages)
         self.ms_const = self.max_pages == self.init_pages
+        self.pdmax = self.opts.pdmax or PDMAX[dialect]
 
     def fn(self, idx):
         if idx in self.fns:
@@ -487,7 +492,7 @@ class Compiler:
                     continue
             if not self.dead and op not in ("block", "loop", "if", "else", "end"):
                 snap = self.st.copy()
-                self.worst = (0, 0, 0)
+                self.worst = (0, 0, 0, 0)
                 term = self.instr(pos, ins)
                 if term is None and self.over_limit() and snap.ninstr > 0:
                     self.st = snap
@@ -495,7 +500,7 @@ class Compiler:
                     cut.height = len(self.st.stack)
                     self.finish(self.label_assign(cut, pos, len(self.st.stack), []))
                     self.begin(cut, self.plain_state(fn, cut.height))
-                    self.worst = (0, 0, 0)
+                    self.worst = (0, 0, 0, 0)
                     term = self.instr(pos, ins)
                 self.st.ninstr += 1
                 pos += 1
@@ -507,8 +512,8 @@ class Compiler:
 
     def over_limit(self):
         o = self.opts
-        t, dep, h = self.worst
-        if t > o.tmax or dep > o.dmax or h > o.hmax or self.st.ninstr >= o.maxi:
+        t, dep, h, pd = self.worst
+        if t > o.tmax or dep > o.dmax or h > o.hmax or pd > self.pdmax or self.st.ninstr >= o.maxi:
             return True
         total = sum(len(e[1].sql) for e in self.st.events)
         for i in self.st.dirty:
@@ -521,7 +526,7 @@ class Compiler:
 
     def track(self, v):
         w = self.worst
-        self.worst = (max(w[0], len(v.sql)), max(w[1], v.depth), max(w[2], v.heavy))
+        self.worst = (max(w[0], len(v.sql)), max(w[1], v.depth), max(w[2], v.heavy), max(w[3], v.pd))
         return v
 
     def begin(self, seg, st):

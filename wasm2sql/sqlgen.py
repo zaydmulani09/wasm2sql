@@ -1,4 +1,19 @@
+import re
+
 M32 = 4294967295
+TOK = re.compile(r"\(|\)|\bCASE\b|\bEND\b")
+
+
+def nest(s):
+    d = m = 0
+    for t in TOK.findall(s):
+        if t == "(" or t == "CASE":
+            d += 1
+            if d > m:
+                m = d
+        else:
+            d -= 1
+    return m
 M64 = (1 << 64) - 1
 I64MIN = -(1 << 63)
 I64MAX = (1 << 63) - 1
@@ -15,10 +30,11 @@ def to_s32(v):
 
 
 class V:
-    __slots__ = ("sql", "isbool", "const", "col", "depth", "heavy", "blob")
+    __slots__ = ("sql", "isbool", "const", "col", "depth", "heavy", "blob", "pd")
 
-    def __init__(self, sql, isbool=False, const=None, col=None, depth=0, heavy=0, blob=False):
+    def __init__(self, sql, isbool=False, const=None, col=None, depth=0, heavy=0, blob=False, pd=None):
         self.sql = sql
+        self.pd = nest(sql) if pd is None else pd
         self.isbool = isbool
         self.const = const
         self.col = col
@@ -46,15 +62,23 @@ class Dialect:
         self.memo = {}
 
     def const(self, v):
-        return V(lit(self, v), const=v)
+        s = lit(self, v)
+        return V(s, const=v, pd=1 if s[0] == "(" else 0)
 
     def col(self, name, blob=False):
-        return V(name, col=name, blob=blob)
+        return V(name, col=name, blob=blob, pd=0)
 
     def mk(self, sql, args, isbool=False, heavy=0, blob=False):
         depth = 1 + max([a.depth for a in args], default=0)
         h = heavy + sum(a.heavy for a in args)
-        return V(sql, isbool=isbool, depth=depth, heavy=h, blob=blob)
+        res = sql
+        top = 0
+        for a in sorted(args, key=lambda a: -len(a.sql)):
+            if a.pd > 1:
+                res = res.replace(a.sql, "@")
+                if a.pd > top:
+                    top = a.pd
+        return V(sql, isbool=isbool, depth=depth, heavy=h, blob=blob, pd=nest(res) + top)
 
     def ival(self, v):
         if v.isbool:
@@ -176,29 +200,27 @@ class SQLite(Dialect):
     def gt0max(self, a, b):
         return "max(%s, %s)" % (a, b)
 
-    def bitstr(self, a, n):
-        s = "printf('%%0%dX', %s)" % (n // 4, a)
-        for dg, bits in zip("0123456789ABCDEF", ["%04d" % int(bin(i)[2:]) for i in range(16)]):
-            s = "replace(%s, '%s', '%s')" % (s, dg, bits.replace("0", "g").replace("1", "h"))
-        return s
-
     def i32_clz(self, a):
-        return "(32 - length(ltrim(%s, 'g')))" % self.bitstr(a, 32)
+        return "(32 - (%s))" % " + ".join("(%s >= %d)" % (a, 1 << k) for k in range(32))
 
     def i32_ctz(self, a):
-        return "(32 - length(rtrim(%s, 'g')))" % self.bitstr(a, 32)
+        return "(%s)" % " + ".join("((%s & %d) = 0)" % (a, (1 << (k + 1)) - 1) for k in range(32))
 
     def i64_clz(self, a):
-        return "(64 - length(ltrim(%s, 'g')))" % self.bitstr(a, 64)
+        return "(CASE WHEN %s < 0 THEN 0 ELSE 64 - (%s) END)" % (a, " + ".join("(%s >= %d)" % (a, 1 << k) for k in range(63)))
 
     def i64_ctz(self, a):
-        return "(64 - length(rtrim(%s, 'g')))" % self.bitstr(a, 64)
+        masks = [(1 << (k + 1)) - 1 for k in range(63)] + [-1]
+        return "(%s)" % " + ".join("((%s & %s) = 0)" % (a, m if m >= 0 else "(-1)") for m in masks)
+
+    def popcnt(self, a, nib):
+        return "(%s)" % " + ".join("substr('0112122312232334', ((%s >> %d) & 15) + 1, 1)" % (a, 4 * k) for k in range(nib))
 
     def i32_popcnt(self, a):
-        return "length(replace(%s, 'g', ''))" % self.bitstr(a, 32)
+        return self.popcnt(a, 8)
 
     def i64_popcnt(self, a):
-        return "length(replace(%s, 'g', ''))" % self.bitstr(a, 64)
+        return self.popcnt(a, 16)
 
     def i64_mul(self, a, b):
         al = "(%s & 4294967295)" % a
