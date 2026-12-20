@@ -19,3 +19,6 @@ wasm2sql = "wasm2sql.__main__:main"
 
 [tool.setuptools]
 packages = ["wasm2sql"]
+
+[tool.setuptools.package-data]
+wasm2sql = ["softfloat.wasm"]

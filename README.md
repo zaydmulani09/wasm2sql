@@ -14,7 +14,7 @@ your code (Rust, C, Zig, ...) -> .wasm -> wasm2sql -> one WITH RECURSIVE query
 
 The generated query is a small virtual machine written as a recursive common table expression. Each row is one machine state: a program counter, a set of registers, the linear memory as a blob, and a call stack. Each recursive step runs a whole stretch of compiled code at once. When the program returns, the final row holds the result.
 
-It handles the full integer part of WebAssembly: i32 and i64 arithmetic with exact wrapping, signed and unsigned division with traps, shifts, rotates, clz, ctz and popcnt, every load and store width, `memory.grow`, `memory.fill` and `memory.copy`, globals, `br_table`, direct and indirect calls, recursion and multi-value blocks. WASI `fd_write` is emulated, so a C program that calls `printf` prints into a column and its stdout comes back as rows.
+It handles i32 and i64 arithmetic with exact wrapping, signed and unsigned division with traps, shifts, rotates, clz, ctz and popcnt, every load and store width, `memory.grow`, `memory.fill` and `memory.copy`, globals, `br_table`, direct and indirect calls, recursion and multi-value blocks. f32 and f64 work too, bit exact, through a soft-float library that is compiled to wasm and linked into your module. WASI `fd_write` is emulated, so a C program that calls `printf` prints into a column and its stdout comes back as rows.
 
 Some uses:
 
@@ -99,8 +99,7 @@ pub extern "C" fn sha256_hex(len: usize) -> usize {
 
 ```
 $ wasm2sql examples/wasm/hello.wasm -e _start -d postgres -o hello.sql
-warning: 2 kinds of float instructions (f64.lt, f64.ne) are compiled as traps; the query fails only if one runs
-wrote hello.sql: 1643709 bytes of SQL, 442 machine states, 52 registers
+wrote hello.sql: 2227882 bytes of SQL, 721 machine states, 52 registers
 $ psql -X -q -t -f hello.sql
  Hello from C, compiled to WebAssembly, running as one SQL query.
  Primes below 60: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59
@@ -110,9 +109,10 @@ $ psql -X -q -t -f hello.sql
  16! = 20922789888000
  20! = 2432902008176640000
  left    |   right|0xbeef|ok
+ sqrt(2) ~ 1.414213562373, pi ~ 3.14159, 0.333333, 6.022141e+23
 ```
 
-This is the real wasi-libc `printf` (musl), not a stub. Each line of stdout is one row.
+This is the real wasi-libc `printf` (musl), not a stub, including its floating point formatting. Each line of stdout is one row.
 
 ### Decompressing gzip blobs stored in a table
 
@@ -178,6 +178,8 @@ which reads the hex digits as a number using JSON5 hex literals, with no per-byt
 
 Constant expressions are folded at compile time. `clz`, `ctz` and `popcnt` use bit strings in Postgres and DuckDB and sums of comparisons in SQLite.
 
+**Floats.** Native `REAL`, `float8` and `DOUBLE` do not follow WebAssembly rules (SQLite cannot store NaN, Postgres raises an error on overflow, and all three compare NaN differently), so floats are kept as their raw bits in integer registers. Loads, stores, `abs`, `neg`, `copysign` and the `reinterpret` instructions are plain bit operations. Everything else becomes a call into a small soft-float library: addition, subtraction, multiplication and division come from LLVM's compiler-rt, and comparisons, `min`, `max`, `sqrt`, rounding and all conversions are written in integer C in `softfloat/softfloat.c`. The library is compiled to wasm once (`softfloat/build.sh`), shipped as `wasm2sql/softfloat.wasm`, and the compiler appends the functions a module needs and rewrites the float instructions into calls. Results are correctly rounded and bit exact. A float operation costs a function call, so float heavy code is slower than integer code.
+
 **Traps.** Memory bounds, division by zero, integer overflow, failed indirect calls and `unreachable` raise an error from inside the query. The error message contains `wasm trap: ...` (SQLite through a deliberately invalid JSON path, Postgres through a failed cast, DuckDB through `error()`). Trap conditions are checked in the `pc` column, which is evaluated first, so a trap fires before any other column is computed.
 
 **WASI.** `fd_write` is compiled from a small built-in function that appends the bytes of each iovec to `o`. `proc_exit`, `fd_close`, `fd_seek`, `fd_fdstat_get`, `args_*`, `environ_*`, `clock_time_get` and `random_get` have simple stand-ins. Other imports are rejected at compile time with a clear message.
@@ -223,13 +225,13 @@ Supported:
 * `block`, `loop`, `if`, `br`, `br_if`, `br_table`, `return`, `unreachable`, `select`, multi-value blocks and functions
 * direct calls, recursion, `call_indirect` through tables with type checks
 * mutable and immutable globals, data segments, a start function
-* bit level float operations that do not need IEEE arithmetic: `f32/f64.load`, `store`, `const`, `abs`, `neg`, `copysign` and the `reinterpret` instructions
+* all f32 and f64 instructions, including the saturating truncations, through the soft-float library
 * WASI output through `fd_write`, plus `proc_exit` and a few stand-ins
 * modules from Rust (`wasm32-unknown-unknown`), C (clang, with or without wasi-libc) and anything else that produces plain wasm32
 
 Not supported:
 
-* floating point arithmetic, comparisons and conversions (`f64.add`, `f64.lt`, `f64.convert_i32_s` and so on). They compile into a trap and the compiler prints a warning. A program that never executes them, like the printf example, works fine. A program that does hits a `wasm trap: unsupported float operation` error.
+* NaN payloads: a NaN result is always a NaN, but its payload bits can differ from what a native engine produces (WebAssembly allows this)
 * SIMD, threads and atomics, exceptions, tail calls, `memory64`, multiple memories
 * table instructions (`table.get`, `table.set`, `table.grow` and friends) and reference types beyond plain function tables
 * imports other than the WASI functions listed above
@@ -239,14 +241,15 @@ Practical limits:
 
 * Every step copies the touched part of memory into the next row, so performance depends heavily on memory footprint. Link with a small stack placed at the bottom of memory (`-zstack-size=16384 --stack-first`, see `examples/rust/.cargo/config.toml`) and avoid allocators that grab memory above the initial pages.
 * Postgres keeps every row of a recursive query until the query ends, so a long run with a large memory uses a lot of temporary disk space. DuckDB keeps only the latest row (the query uses `USING KEY`).
-* Large programs produce large SQL. The printf example is between 0.8 and 1.6 MB of SQL (depending on the database) for 100 KB of wasm.
+* Large programs produce large SQL. The printf example is between 1.4 and 2.2 MB of SQL (depending on the database) for 100 KB of wasm.
 * There is no step limit by default. An infinite loop in the program is an infinite query unless you pass `--max-steps`.
 
 ## Testing
 
 `tests/run_tests.py` compiles test modules and compares every exported function against wasmtime on random and edge case inputs, in every database:
 
-* one export per operator and per operator with a constant operand, for all i32 and i64 operators (791 functions)
+* one export per operator and per operator with a constant operand, for all i32 and i64 operators (793 functions)
+* every f32 and f64 instruction on random values plus zeros, infinities, NaNs, subnormals and rounding edge cases (68 functions)
 * memory: every load and store width, offsets, out of bounds traps, `memory.grow`, `fill` and `copy`
 * control flow: `br_table`, nested loops, early returns, indirect calls with type mismatches, mutual recursion, deep recursion, multi-value calls, globals
 * random programs from a small fuzzer (`tests/fuzz.py`) that mixes arithmetic, loads and stores, branches, loops and calls

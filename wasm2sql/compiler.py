@@ -580,7 +580,8 @@ class Compiler:
                     return pos + 1
                 if c.els is not None:
                     self.ctrl.append(c)
-                return self.goto(tpos, c.height, params)
+                r = self.goto(tpos, c.height, params)
+                return None if r is True else r
             a = self.label_assign(self.pseg(tpos), tpos, c.height, params)
             st.events.append(("exit", self.notb(cond), a))
             self.track(cond)
