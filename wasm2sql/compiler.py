@@ -138,6 +138,7 @@ class Compiler:
         self.mutglobals = [i for i, g in enumerate(module.globals) if g["mut"]]
         self.nregs = 0
         self.warnings = []
+        self.float_ops = set()
         self.uses_out = False
         mem = module.mems[0] if module.mems else None
         self.has_mem = mem is not None
@@ -375,6 +376,9 @@ class Compiler:
             f.entry = self.seg(f, "entry", 0, "entry")
         for f in fns:
             self.compile_fn(f)
+        if self.float_ops:
+            self.warnings.append("%d kinds of float instructions (%s) are compiled as traps; the query fails only if one runs" % (
+                len(self.float_ops), ", ".join(sorted(self.float_ops)[:6]) + (", ..." if len(self.float_ops) > 6 else "")))
         return self.assemble()
 
     def reg(self, i):
@@ -975,12 +979,8 @@ class Compiler:
         self.guard(self.d.const(1), "unsupported float operation %s" % op)
         for _ in range(pushes):
             self.push(self.d.const(0))
-        if op not in self.warned_float():
-            self.warnings.append("float instruction %s is compiled as a trap" % op)
+        self.float_ops.add(op)
         return None
-
-    def warned_float(self):
-        return {w.split()[2] for w in self.warnings if w.startswith("float instruction")}
 
     def bounds(self, addr, n):
         if not self.opts.bounds or not self.has_mem:

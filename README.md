@@ -1,0 +1,274 @@
+# wasm2sql
+
+wasm2sql compiles a WebAssembly module into one plain SQL query. The query runs inside SQLite, DuckDB or Postgres with no extensions, no user defined functions and no procedural language. You can take a Rust crate or a C program, build it for wasm32, and run it in a database that does not let you install anything.
+
+![demo](docs/demo.gif)
+
+The recording shows a Rust function that uses the `sha2` crate turned into SQL and run by the `sqlite3` shell and by `psql` (the hash matches `sha256sum`), a C program using `printf` running inside Postgres, and a gzip blob stored in a DuckDB table being decompressed by `miniz_oxide`. There is also an [mp4 version](docs/demo.mp4).
+
+## What it does
+
+```
+your code (Rust, C, Zig, ...) -> .wasm -> wasm2sql -> one WITH RECURSIVE query
+```
+
+The generated query is a small virtual machine written as a recursive common table expression. Each row is one machine state: a program counter, a set of registers, the linear memory as a blob, and a call stack. Each recursive step runs a whole stretch of compiled code at once. When the program returns, the final row holds the result.
+
+It handles the full integer part of WebAssembly: i32 and i64 arithmetic with exact wrapping, signed and unsigned division with traps, shifts, rotates, clz, ctz and popcnt, every load and store width, `memory.grow`, `memory.fill` and `memory.copy`, globals, `br_table`, direct and indirect calls, recursion and multi-value blocks. WASI `fd_write` is emulated, so a C program that calls `printf` prints into a column and its stdout comes back as rows.
+
+Some uses:
+
+* hash, encode, compress or validate data inside a managed Postgres or a locked warehouse where extensions are not allowed
+* run the exact same parsing or checksum code in the application and in the database
+* ship a "function" as a single `.sql` file that works on SQLite, DuckDB and Postgres
+
+It is slow compared to native code (see the benchmarks), so it fits small, important pieces of logic, not bulk number crunching.
+
+## Quick start
+
+Requirements: Python 3.9 or newer. Nothing else is needed to compile. To run queries you need the database you target (the `sqlite3` module in Python is enough for SQLite, `duckdb` and `psycopg` for the others).
+
+```
+git clone https://github.com/zaydmulani09/wasm2sql
+cd wasm2sql
+pip install -e .
+```
+
+Compile a function to a query and run it with the `sqlite3` shell:
+
+```
+$ wasm2sql examples/wasm/fib.wasm --export fib --args 40 --dialect sqlite -o fib.sql
+wrote fib.sql: 14695 bytes of SQL, 6 machine states, 8 registers
+$ sqlite3 < fib.sql
+102334155
+```
+
+Or let wasm2sql compile and run it in one go:
+
+```
+$ wasm2sql run examples/wasm/crc32.wasm --export crc32 --buffer BUF --input-text hello --output int --db sqlite --stats
+907060870
+sqlite: 772 steps in 0.005s (165019 steps/s), compile 0.004s, 32436 bytes of SQL
+```
+
+Options that matter most:
+
+| option | meaning |
+|---|---|
+| `--export NAME` | the exported function to call |
+| `--dialect sqlite\|duckdb\|postgres` | target database for the generated file |
+| `--args 1 2 3` | integer arguments baked into the query |
+| `--buffer BUF` | address (a number or the name of an exported global) where an input blob is copied before the call; the function is then called with `(ptr, len)` or `(len)` |
+| `--input-text`, `--input-file` | the input placed in the buffer |
+| `--output int\|stdout\|text\|blob\|hex` | what the final SELECT returns |
+| `--function NAME` | wrap the query as a Postgres `LANGUAGE sql` function, a DuckDB macro, or a SQLite view |
+| `--no-bounds-checks` | skip memory bounds checks (faster, not safe) |
+| `--max-steps N` | stop after N steps |
+
+## Examples
+
+All of these are in `examples/`. The `.wasm` files are committed, and `examples/build.sh` rebuilds them from source (Rust with the `wasm32-unknown-unknown` target, clang with the wasm32 target and wasi-libc).
+
+### A Rust crate as a Postgres function
+
+```
+$ wasm2sql examples/wasm/sha256.wasm -e sha256_hex --buffer BUF --input text --output text \
+    -d postgres --function sha256 -o sha256.sql
+$ psql -f sha256.sql
+$ psql -c "SELECT word, sha256(word) FROM (VALUES ('apple'), ('banana')) t(word);"
+  word  |                              sha256
+--------+------------------------------------------------------------------
+ apple  | 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b
+ banana | b493d48364afe44d11c0165cf470a4164d1e2609911ef998be868d46ade3de4e
+$ printf apple | sha256sum
+3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b  -
+```
+
+The Rust side is an ordinary `no_std` crate (`examples/rust/sha256/src/lib.rs`):
+
+```rust
+#[no_mangle]
+pub extern "C" fn sha256_hex(len: usize) -> usize {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let digest = Sha256::digest(&buf[..len]);
+    ...
+}
+```
+
+### C with printf inside Postgres
+
+```
+$ wasm2sql examples/wasm/hello.wasm -e _start -d postgres -o hello.sql
+warning: 2 kinds of float instructions (f64.lt, f64.ne) are compiled as traps; the query fails only if one runs
+wrote hello.sql: 1643709 bytes of SQL, 442 machine states, 52 registers
+$ psql -X -q -t -f hello.sql
+ Hello from C, compiled to WebAssembly, running as one SQL query.
+ Primes below 60: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59
+  4! = 24
+  8! = 40320
+ 12! = 479001600
+ 16! = 20922789888000
+ 20! = 2432902008176640000
+ left    |   right|0xbeef|ok
+```
+
+This is the real wasi-libc `printf` (musl), not a stub. Each line of stdout is one row.
+
+### Decompressing gzip blobs stored in a table
+
+`--function` on SQLite creates a view that runs the program once per row of an arguments table:
+
+```
+$ wasm2sql examples/wasm/inflate.wasm -e gunzip --buffer BUF -d sqlite --function gunzip -o gunzip.sql
+$ sqlite3 files.db < gunzip.sql
+$ sqlite3 files.db "INSERT INTO gunzip_args(input) VALUES (readfile('notes.txt.gz')); SELECT output FROM gunzip;"
+```
+
+On DuckDB the same flag creates a macro, so `SELECT name, gunzip(data) FROM files` works directly. The inflate code is the `miniz_oxide` crate.
+
+### A Lisp interpreter written in C
+
+```
+$ wasm2sql run examples/wasm/lisp.wasm -e run --buffer BUF --output stdout --db sqlite \
+    --input-text "(define (sq x) (* x x)) (list (sq 12) (sq 99))"
+=> (144 9801)
+```
+
+`examples/c/lisp.c` is a small interpreter with closures, `define`, `let`, `cond` and recursion. Running `examples/c/demo.lisp` (recursive Fibonacci for 0 to 9 and factorial of 20) takes about 59,000 steps.
+
+A short generated query you can read in full is in `examples/sql/fact_postgres.sql`.
+
+## How it works
+
+The generated query has this shape:
+
+```sql
+WITH RECURSIVE s(pc, n, cs, m, ml, o, g0, r0, r1, ...) AS (
+  SELECT <entry state>
+  UNION ALL
+  SELECT <next pc>, n + 1, <next call stack>, <next memory>, ..., <next r0>, ...
+  FROM s WHERE pc >= 0
+)
+SELECT r0 FROM s WHERE pc < 0;
+```
+
+`pc` says which piece of code runs next, `n` counts steps, `cs` is the call stack, `m` is linear memory, `ml` is how much of memory exists so far, `o` collects stdout, `g*` are mutable globals and `r*` are registers. When the program returns to the top level, `pc` becomes -1 and the recursion stops.
+
+**The operand stack disappears at compile time.** WebAssembly is a stack machine, but the stack depth at every instruction is fixed, so the compiler simulates the stack symbolically. A function's locals become registers `r0..`, and stack slot `d` becomes register `nlocals + d`. Instructions turn into nested SQL expressions over the registers of the previous row, so `local.get 0; local.get 1; i32.add; local.set 2` becomes `r2 = ((r0 + r1) & 4294967295)` with no intermediate state.
+
+**Many instructions run per step.** A step is a whole stretch of straight-line code. A conditional branch does not end the step: the step keeps going and every register it writes gets a `CASE` that picks the value for the path actually taken, so loops with early exits often take one step per iteration. Branches to a join point can also continue into the code after the join, and backward branches can unroll a loop a few times. A step ends at calls, returns and computed jumps, or when the expressions would get too large. The size limits differ per database, because SQLite 3.45 and older allow only about 100 levels of parser nesting while Postgres allows much deeper expressions.
+
+**Dispatch.** Each column of the recursive SELECT is a `CASE` on `pc` that only lists the code pieces that write it. Postgres and DuckDB get a balanced binary tree of `CASE WHEN pc < k`, so a lookup is a handful of comparisons. SQLite gets a list of `UNION ALL` recursive SELECTs, each covering a small range of `pc` with a flat `CASE`, which keeps nesting shallow.
+
+**Calls.** A call pushes the caller's live registers (from a liveness analysis) and the return address onto `cs`, puts the arguments in `r0..`, and jumps to the callee. Locals that the callee cannot touch stay in their registers. The return reads the address from the top of `cs`, and the code after the call restores what it saved and pops the frame. `cs` is a JSON array in SQLite, a `bigint[]` in Postgres and a `LIST` in DuckDB. Indirect calls check the table slot and the function type and trap on a mismatch.
+
+**Memory is a blob stored backwards.** Byte `a` of linear memory lives at position `length - a` of the blob. A little endian load of `n` bytes is then one contiguous slice whose bytes are already in big endian order, so in SQLite a 32 bit load is
+
+```sql
+json_extract('0x0' || hex(substr(m, -(addr + 4), 4)), '$')
+```
+
+which reads the hex digits as a number using JSON5 hex literals, with no per-byte work. A store rebuilds the blob from three slices: the part above the written bytes, the new bytes, and the part below. Memory is also lazy: the blob only covers addresses up to the highest byte ever written, and anything above reads as zero, so a program that touches 20 KB of a 1 MB memory carries 20 KB per row. Postgres uses `bytea` with `substring` and `overlay`, DuckDB uses `BLOB` slices. Within one step the compiler forwards stored values straight to later loads of the same address and skips loads past stores that cannot overlap.
+
+**i64 per database.** All integers are stored in 64 bit columns. i32 values are kept unsigned in `[0, 2^32)` and masked after each operation. i64 values are stored as signed 64 bit integers, which needs care because SQLite turns an overflowing addition into a float and Postgres and DuckDB raise an error:
+
+* SQLite: addition and subtraction work on 32 bit halves and recombine with `<<`, which wraps. Multiplication splits into 32 and 16 bit pieces. Unsigned division and remainder are built from signed division of the low 63 bits plus a correction step.
+* Postgres: addition and subtraction use the same halves trick (Postgres shifts wrap), multiplication and unsigned division go through `numeric` and wrap back.
+* DuckDB: arithmetic goes through `HUGEINT` and wraps back to `BIGINT`. Left shifts of negative numbers raise errors in DuckDB, so those are computed with multiplication.
+
+Constant expressions are folded at compile time. `clz`, `ctz` and `popcnt` use bit strings in Postgres and DuckDB and sums of comparisons in SQLite.
+
+**Traps.** Memory bounds, division by zero, integer overflow, failed indirect calls and `unreachable` raise an error from inside the query. The error message contains `wasm trap: ...` (SQLite through a deliberately invalid JSON path, Postgres through a failed cast, DuckDB through `error()`). Trap conditions are checked in the `pc` column, which is evaluated first, so a trap fires before any other column is computed.
+
+**WASI.** `fd_write` is compiled from a small built-in function that appends the bytes of each iovec to `o`. `proc_exit`, `fd_close`, `fd_seek`, `fd_fdstat_get`, `args_*`, `environ_*`, `clock_time_get` and `random_get` have simple stand-ins. Other imports are rejected at compile time with a clear message.
+
+## Benchmarks
+
+Measured on a 4 core Linux machine with SQLite 3.45.1 (Python `sqlite3`), Postgres 16.16 and DuckDB 2.0.1 (one thread). Wall time is the full query, including parsing and planning, and does not include compiling the wasm (a fraction of a second for all of these). A step is one row of the recursive query. Run `python bench/bench.py` to reproduce.
+
+| program | database | steps | wall time | steps/s | SQL size |
+|---|---|---:|---:|---:|---:|
+| SHA-256 of 1 KiB (Rust sha2) | sqlite | 1183 | 0.06 s | 20168 | 521 KB |
+| SHA-256 of 1 KiB (Rust sha2) | postgres | 1134 | 0.17 s | 6788 | 737 KB |
+| SHA-256 of 1 KiB (Rust sha2) | duckdb | 1138 | 2.36 s | 482 | 396 KB |
+| base64 of 768 bytes (Rust base64) | sqlite | 627 | 0.12 s | 5130 | 149 KB |
+| base64 of 768 bytes (Rust base64) | postgres | 596 | 0.11 s | 5404 | 161 KB |
+| base64 of 768 bytes (Rust base64) | duckdb | 627 | 0.82 s | 768 | 196 KB |
+| CRC32 of 1 KiB (C) | sqlite | 1792 | 0.01 s | 128337 | 41 KB |
+| CRC32 of 1 KiB (C) | postgres | 1026 | 0.01 s | 80074 | 45 KB |
+| CRC32 of 1 KiB (C) | duckdb | 1791 | 0.16 s | 11379 | 29 KB |
+| printf demo (C, WASI) | sqlite | 4151 | 0.16 s | 26128 | 839 KB |
+| printf demo (C, WASI) | postgres | 4110 | 0.43 s | 9453 | 1604 KB |
+| printf demo (C, WASI) | duckdb | 4112 | 9.84 s | 418 | 1123 KB |
+| gunzip 2.4 KiB of text (Rust miniz_oxide) | sqlite | 7603 | 0.65 s | 11738 | 542 KB |
+| gunzip 2.4 KiB of text (Rust miniz_oxide) | postgres | 7582 | 1.11 s | 6834 | 788 KB |
+| gunzip 2.4 KiB of text (Rust miniz_oxide) | duckdb | 7582 | 12.80 s | 592 | 850 KB |
+| Lisp: fib 0..9, fact 20 (C interpreter) | sqlite | 58775 | 17.82 s | 3298 | 1225 KB |
+| Lisp: fib 0..9, fact 20 (C interpreter) | postgres | 55567 | 12.72 s | 4370 | 2374 KB |
+| Lisp: fib 0..9, fact 20 (C interpreter) | duckdb | 59802 | 241.26 s | 248 | 1680 KB |
+
+Some things these numbers show:
+
+* SQLite is the fastest for most programs. Its per step cost is low and mostly depends on how much memory the program has touched, because every step copies the memory blob into the next row.
+* Postgres does a similar amount of work per step but spends more time planning large queries.
+* DuckDB spends seconds planning large queries and its cost per step grows with the size of the query, so long running programs are slow there. Small functions like CRC32 are fine.
+* The Lisp interpreter is slow everywhere because it touches about 80 KB of memory and executes 750,000 wasm instructions.
+
+## What is supported and what is not
+
+Supported:
+
+* all i32 and i64 instructions, including sign extension operators
+* loads and stores of every width, `memory.size`, `memory.grow`, `memory.fill`, `memory.copy`, `memory.init`
+* `block`, `loop`, `if`, `br`, `br_if`, `br_table`, `return`, `unreachable`, `select`, multi-value blocks and functions
+* direct calls, recursion, `call_indirect` through tables with type checks
+* mutable and immutable globals, data segments, a start function
+* bit level float operations that do not need IEEE arithmetic: `f32/f64.load`, `store`, `const`, `abs`, `neg`, `copysign` and the `reinterpret` instructions
+* WASI output through `fd_write`, plus `proc_exit` and a few stand-ins
+* modules from Rust (`wasm32-unknown-unknown`), C (clang, with or without wasi-libc) and anything else that produces plain wasm32
+
+Not supported:
+
+* floating point arithmetic, comparisons and conversions (`f64.add`, `f64.lt`, `f64.convert_i32_s` and so on). They compile into a trap and the compiler prints a warning. A program that never executes them, like the printf example, works fine. A program that does hits a `wasm trap: unsupported float operation` error.
+* SIMD, threads and atomics, exceptions, tail calls, `memory64`, multiple memories
+* table instructions (`table.get`, `table.set`, `table.grow` and friends) and reference types beyond plain function tables
+* imports other than the WASI functions listed above
+* `data.drop` is accepted but does not stop a later `memory.init` from reading the segment
+
+Practical limits:
+
+* Every step copies the touched part of memory into the next row, so performance depends heavily on memory footprint. Link with a small stack placed at the bottom of memory (`-zstack-size=16384 --stack-first`, see `examples/rust/.cargo/config.toml`) and avoid allocators that grab memory above the initial pages.
+* Postgres keeps every row of a recursive query until the query ends, so a long run with a large memory uses a lot of temporary disk space. DuckDB keeps only the latest row (the query uses `USING KEY`).
+* Large programs produce large SQL. The printf example is between 0.8 and 1.6 MB of SQL (depending on the database) for 100 KB of wasm.
+* There is no step limit by default. An infinite loop in the program is an infinite query unless you pass `--max-steps`.
+
+## Testing
+
+`tests/run_tests.py` compiles test modules and compares every exported function against wasmtime on random and edge case inputs, in every database:
+
+* one export per operator and per operator with a constant operand, for all i32 and i64 operators (791 functions)
+* memory: every load and store width, offsets, out of bounds traps, `memory.grow`, `fill` and `copy`
+* control flow: `br_table`, nested loops, early returns, indirect calls with type mismatches, mutual recursion, deep recursion, multi-value calls, globals
+* random programs from a small fuzzer (`tests/fuzz.py`) that mixes arithmetic, loads and stores, branches, loops and calls
+
+`tests/test_programs.py` runs the real programs (SHA-256, base64, CRC32, printf, the Lisp interpreter and gunzip on blobs stored in a table) in each database and compares the output with Python's `hashlib`, `base64`, `zlib`, `gzip` and with wasmtime.
+
+```
+python tests/run_tests.py --db sqlite,postgres,duckdb --fuzz 20
+python tests/test_programs.py --db sqlite,postgres,duckdb
+```
+
+Postgres is reached through the connection string in `WASM2SQL_PG` (for example `host=/tmp user=postgres`). The CI workflow runs both suites against all three databases.
+
+## Prior art
+
+* **sql.js and PGlite** go the other way: they compile SQLite or Postgres to WebAssembly so the database runs in a browser.
+* **WebAssembly extensions for Postgres** (for example wasmer-postgres and similar projects built on pgrx) run wasm inside Postgres through a native extension. They are much faster, but you have to be allowed to install the extension, which managed services usually do not allow.
+* **Procedural languages** such as PL/Rust, PL/v8 and PL/Python need to be installed too.
+* **Programs written directly in SQL.** People have used recursive CTEs to draw the Mandelbrot set (an example in the SQLite documentation), solve sudoku, and run a small GPT model ("GPT in 500 lines of SQL" on explainextended.com). DuckDB has been used for raycasting and DOOM style rendering experiments. Those are written by hand for one program each. wasm2sql generates the SQL from an existing compiler's output, so any program in a language that targets wasm can run.
+
+I did not find another compiler from WebAssembly to SQL.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
