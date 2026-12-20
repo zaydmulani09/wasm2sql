@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wasm2sql"
+version = "0.1.0"
+description = "Compile WebAssembly modules into a single SQL query for SQLite, DuckDB and Postgres"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Zayd Mulani" }]
+requires-python = ">=3.9"
+
+[project.optional-dependencies]
+test = ["wasmtime", "duckdb", "psycopg[binary]"]
+
+[project.scripts]
+wasm2sql = "wasm2sql.__main__:main"
+
+[tool.setuptools]
+packages = ["wasm2sql"]

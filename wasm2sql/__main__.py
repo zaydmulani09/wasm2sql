@@ -74,7 +74,7 @@ def cmd_compile(argv):
     if args.out:
         with open(args.out, "w") as f:
             f.write(sql)
-        print("wrote %s: %d bytes of SQL, %d steps in the program, %d registers" % (
+        print("wrote %s: %d bytes of SQL, %d machine states, %d registers" % (
             args.out, len(sql), len(c.segs), c.nregs), file=sys.stderr)
     else:
         sys.stdout.write(sql)

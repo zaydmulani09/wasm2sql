@@ -82,10 +82,11 @@ class State:
 
 
 PDMAX = {"sqlite": 22, "postgres": 400, "duckdb": 150}
+TMAX = {"sqlite": 6000, "postgres": 6000, "duckdb": 2000}
 
 
 class Options:
-    def __init__(self, tmax=6000, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None,
+    def __init__(self, tmax=None, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None,
                  dup=0.25):
         self.dup = dup
         self.pdmax = pdmax
@@ -151,6 +152,8 @@ class Compiler:
             self.max_pages = min(self.max_pages, self.opts.max_pages)
         self.ms_const = self.max_pages == self.init_pages
         self.pdmax = self.opts.pdmax or PDMAX[dialect]
+        if self.opts.tmax is None:
+            self.opts.tmax = TMAX[dialect]
 
     def fn(self, idx):
         if idx in self.fns:
