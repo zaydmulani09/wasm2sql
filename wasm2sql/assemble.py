@@ -132,7 +132,8 @@ def arg_sql(c, i, v):
     return "(%d)" % v if v < 0 else str(v)
 
 
-def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", raw=False, max_steps=None, batch=None):
+def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", raw=False, max_steps=None, batch=None,
+          source=None):
     d = c.d
     cols = columns(c)
     per = {}
@@ -175,9 +176,9 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
             regs[0] = ln
         else:
             raise ValueError("buffer mode needs an export taking (ptr, len) or (len)")
-    elif batch is not None:
+    elif batch is not None or source is not None:
         for i in range(nparams):
-            regs[i] = "w2s_v.a%d" % i
+            regs[i] = arg_sql(c, i, "w2s_v.a%d" % i)
     else:
         if len(args) != nparams:
             raise ValueError("export takes %d arguments, got %d" % (nparams, len(args)))
@@ -213,7 +214,8 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
         ivals.append(v)
     extra = " AND n < %d" % max_steps if max_steps else ""
     where = "pc >= 0" + extra
-    key = "w2s_k, " if d.name == "duckdb" or batch is not None else ""
+    multi = batch is not None or source is not None
+    key = "w2s_k, " if d.name == "duckdb" or multi else ""
     head = "WITH RECURSIVE s(%s%s)" % (key, ", ".join(cols))
     if d.name == "duckdb":
         head += " USING KEY (w2s_k)"
@@ -226,6 +228,9 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
                 raise ValueError("export takes %d arguments, got %d" % (nparams, len(a)))
             rows.append("SELECT %d AS w2s_k%s" % (j, "".join(", %s AS a%d" % (arg_sql(c, i, v), i) for i, v in enumerate(a))))
         src = "\nFROM (%s) w2s_v" % " UNION ALL ".join(rows)
+        k0 = "w2s_v.w2s_k, "
+    if source is not None:
+        src = "\nFROM (%s) w2s_v" % source
         k0 = "w2s_v.w2s_k, "
     if step is not None:
         rec = "SELECT %s%s\nFROM s WHERE %s" % ("w2s_k, " if key else "", ",\n".join(step), where)
@@ -242,23 +247,58 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
     stdout = blob_to_text(d, reverse_blob(d, "o"))
     if raw:
         sel = outs + ["%s AS stdout" % stdout, "n AS steps", "pc"]
-        if batch is not None:
+        if multi:
             sel = ["w2s_k"] + sel
         if out in ("blob", "text", "hex") and buf is not None:
             sel.append("%s AS output" % output_expr(c, out, buf))
         last = "pc < 0 OR n >= %d" % max_steps if max_steps else "pc < 0"
-        order = " ORDER BY w2s_k" if batch is not None else ""
+        order = " ORDER BY w2s_k" if multi else ""
         return "%s\nSELECT %s FROM s WHERE %s%s" % (body, ", ".join(sel), last, order)
     if out == "stdout":
         extra, sel = split_lines(d, stdout)
         if extra:
             return "%s,\n%s\n%s" % (body, extra, sel)
         return "%s\n%s" % (body, sel)
+    order = " ORDER BY w2s_k" if multi else ""
     if out in ("blob", "text", "hex"):
-        return "%s\nSELECT %s AS output FROM s WHERE pc < 0" % (body, output_expr(c, out, buf))
+        return "%s\nSELECT %s AS output FROM s WHERE pc < 0%s" % (body, output_expr(c, out, buf), order)
     if out == "none" or not outs:
-        return "%s\nSELECT n AS steps FROM s WHERE pc < 0" % body
-    return "%s\nSELECT %s FROM s WHERE pc < 0" % (body, ", ".join(outs))
+        return "%s\nSELECT n AS steps FROM s WHERE pc < 0%s" % (body, order)
+    return "%s\nSELECT %s FROM s WHERE pc < 0%s" % (body, ", ".join(outs), order)
+
+
+def function_sql(c, name, buf=None, out="int", input_kind="blob"):
+    d = c.d
+    params = c.target.params
+    if buf is not None:
+        argdecl = [("input", "text" if input_kind == "text" else "blob")]
+    else:
+        argdecl = [("a%d" % i, "int") for i in range(len(params))]
+    if d.name == "postgres":
+        types = {"text": "text", "blob": "bytea", "int": "bigint"}
+        decl = ", ".join("%s %s" % (n, types[t]) for n, t in argdecl)
+        if buf is not None:
+            q = build(c, input_sql="input", input_kind=input_kind, buf=buf, out=out)
+        else:
+            q = build(c, args=["a%d" % i for i in range(len(params))], out=out)
+        rt = {"int": "bigint", "stdout": "SETOF text", "text": "text", "hex": "text", "blob": "bytea", "none": "bigint"}[out]
+        return "CREATE OR REPLACE FUNCTION %s(%s) RETURNS %s LANGUAGE sql AS $w2s$\n%s\n$w2s$" % (name, decl, rt, q)
+    if d.name == "duckdb":
+        decl = ", ".join(n for n, _ in argdecl)
+        if buf is not None:
+            q = build(c, input_sql="input", input_kind=input_kind, buf=buf, out=out)
+        else:
+            q = build(c, args=["a%d" % i for i in range(len(params))], out=out)
+        if out == "stdout":
+            return "CREATE OR REPLACE MACRO %s(%s) AS TABLE\n%s" % (name, decl, q)
+        return "CREATE OR REPLACE MACRO %s(%s) AS (\n%s\n)" % (name, decl, q)
+    cols = ", ".join("%s %s" % (n, {"text": "TEXT", "blob": "BLOB", "int": "INTEGER"}[t]) for n, t in argdecl)
+    src = "SELECT rowid AS w2s_k, * FROM %s_args" % name
+    if buf is not None:
+        q = build(c, input_sql="w2s_v.input", input_kind=input_kind, buf=buf, out=out, source=src)
+    else:
+        q = build(c, out=out, source=src)
+    return "CREATE TABLE IF NOT EXISTS %s_args(%s);\nDROP VIEW IF EXISTS %s;\nCREATE VIEW %s AS\n%s" % (name, cols, name, name, q)
 
 
 def output_expr(c, out, buf):

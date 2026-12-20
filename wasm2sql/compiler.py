@@ -85,7 +85,9 @@ PDMAX = {"sqlite": 22, "postgres": 400, "duckdb": 150}
 
 
 class Options:
-    def __init__(self, tmax=6000, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None):
+    def __init__(self, tmax=6000, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None,
+                 dup=3.0):
+        self.dup = dup
         self.pdmax = pdmax
         self.tmax = tmax
         self.dmax = dmax
@@ -224,51 +226,6 @@ class Compiler:
         f = self.mod.funcs[idx]
         return f.params, f.results
 
-    def max_depth(self, fn):
-        mod = self.mod
-        h = 0
-        mx = 0
-        ctrl = []
-        dead = 0
-        for ins in fn.body:
-            op = ins[0]
-            if dead:
-                if op in ("block", "loop", "if"):
-                    dead += 1
-                    continue
-                if op == "end" or op == "else":
-                    if dead > 1:
-                        if op == "end":
-                            dead -= 1
-                        continue
-                    dead = 0
-                else:
-                    continue
-            if op in ("block", "loop", "if"):
-                if op == "if":
-                    h -= 1
-                np_, nr = blocktype_arity(mod, ins[1])
-                ctrl.append((h - np_, np_, nr))
-            elif op == "else":
-                c = ctrl[-1]
-                h = c[0] + c[1]
-            elif op == "end":
-                if ctrl:
-                    c = ctrl.pop()
-                    h = c[0] + c[2]
-            elif op in ("br", "br_table", "return", "unreachable", "@halt"):
-                if ctrl:
-                    dead = 1
-                    h = ctrl[-1][0]
-                else:
-                    dead = 1
-            else:
-                pops, pushes = self.effect(ins)
-                h -= pops
-                h += pushes
-            mx = max(mx, h)
-        return mx + 2
-
     def effect(self, ins):
         op = ins[0]
         if op in ("call", "call_indirect"):
@@ -396,7 +353,7 @@ class Compiler:
         fns = self.reachable(drv)
         self.order = fns
         for f in fns:
-            f.maxdepth = self.max_depth(f)
+            f.maxdepth = self.analyze(f)
             f.nregs = f.nlocals + f.maxdepth
             self.nregs = max(self.nregs, f.nregs, len(f.params), len(f.results))
         calls = {f.idx: self.callees(f) for f in fns}
@@ -440,75 +397,144 @@ class Compiler:
         st.dirty = set()
         return st
 
+    def analyze(self, fn):
+        body = fn.body
+        n = len(body)
+        ends, elses = match_blocks(body)
+        height = [None] * (n + 1)
+        encl = [()] * (n + 1)
+        binfo = {}
+        info = []
+        h = 0
+        dead = False
+        mx = 0
+        for i, ins in enumerate(body):
+            encl[i] = tuple(x[0] for x in info)
+            height[i] = None if dead else h
+            if not dead and h > mx:
+                mx = h
+            op = ins[0]
+            if op in ("block", "loop", "if"):
+                np_, nr = blocktype_arity(self.mod, ins[1])
+                if op == "if" and not dead:
+                    h -= 1
+                base = None if dead else h - np_
+                info.append((i, base, np_, nr))
+                binfo[i] = Ctrl(op, base, np_, nr, i, ends[i], elses.get(i))
+                continue
+            if op == "else":
+                _, base, np_, nr = info[-1]
+                dead = base is None
+                if not dead:
+                    h = base + np_
+                continue
+            if op == "end":
+                if info:
+                    _, base, np_, nr = info.pop()
+                    dead = base is None
+                    if not dead:
+                        h = base + nr
+                continue
+            if dead:
+                continue
+            if op in ("br", "br_table", "return", "unreachable", "@halt"):
+                dead = True
+                continue
+            pops, pushes = self.effect(ins)
+            h += pushes - pops
+            if h > mx:
+                mx = h
+        encl[n] = ()
+        fn.height = height
+        fn.encl = encl
+        fn.binfo = binfo
+        fn.ends = ends
+        fn.elses = elses
+        return mx + 2
+
     def compile_fn(self, fn):
         self.f = fn
         body = fn.body
-        ends, elses = match_blocks(body)
-        self.ends = ends
-        self.elses = elses
-        self.live = self.liveness(fn, ends, elses)
+        self.ends = fn.ends
+        self.elses = fn.elses
+        self.live = self.liveness(fn, fn.ends, fn.elses)
         targeted = set()
-        ctrl = []
         for i, ins in enumerate(body):
             op = ins[0]
-            if op in ("block", "loop", "if"):
-                ctrl.append(i)
-            elif op == "end" and ctrl:
-                ctrl.pop()
-            elif op in ("br", "br_if"):
-                if ins[1] < len(ctrl):
-                    targeted.add(ctrl[-1 - ins[1]])
-            elif op == "br_table":
-                for lbl in list(ins[1]) + [ins[2]]:
-                    if lbl < len(ctrl):
-                        targeted.add(ctrl[-1 - lbl])
+            if op in ("br", "br_if", "br_table"):
+                lbls = [ins[1]] if op != "br_table" else list(ins[1]) + [ins[2]]
+                en = fn.encl[i]
+                for lbl in lbls:
+                    if lbl < len(en):
+                        targeted.add(en[-1 - lbl])
         self.targeted = targeted
+        self.budget = int(len(body) * self.opts.dup) + 300
+        self.work = []
         st = self.plain_state(fn, 0)
         for i in range(len(fn.params), fn.nlocals):
             st.locals[i] = self.d.const(0)
             st.dirty.add(i)
-        self.cur = fn.entry
+        self.work.append((fn.entry, st, 0))
+        while self.work:
+            seg, st, pos = self.work.pop()
+            if seg.cols is not None:
+                continue
+            self.process(seg, st, pos)
+
+    def pseg(self, pos):
+        k = (self.f.idx, ("P", pos))
+        if k in self.segkeys:
+            return self.segkeys[k]
+        s = self.seg(self.f, ("P", pos), pos, "label")
+        s.height = self.f.height[pos]
+        self.work.append((s, None, pos))
+        return s
+
+    def process(self, seg, st, pos):
+        fn = self.f
+        body = fn.body
+        self.cur = seg
+        if st is None:
+            st = self.plain_state(fn, fn.height[pos])
         self.st = st
-        self.ctrl = []
-        self.dead = 0
-        pos = 0
-        n = len(body)
-        while pos < n:
+        self.ctrl = [fn.binfo[b] for b in fn.encl[pos]]
+        while True:
             ins = body[pos]
             op = ins[0]
-            if self.dead:
-                if op in ("block", "loop", "if"):
-                    self.dead += 1
-                    pos += 1
-                    continue
-                if op in ("end", "else"):
-                    if self.dead > 1:
-                        if op == "end":
-                            self.dead -= 1
-                        pos += 1
-                        continue
-                else:
-                    pos += 1
-                    continue
-            if not self.dead and op not in ("block", "loop", "if", "else", "end"):
-                snap = self.st.copy()
-                self.worst = (0, 0, 0, 0)
-                term = self.instr(pos, ins)
-                if term is None and self.over_limit() and snap.ninstr > 0:
+            self.budget -= 1
+            if op in ("block", "loop", "if", "else", "end"):
+                pos = self.control(pos, ins)
+                if pos is None:
+                    return
+                continue
+            snap = self.st.copy()
+            self.worst = (0, 0, 0, 0)
+            term = self.instr(pos, ins)
+            if term is None:
+                if self.over_limit() and snap.ninstr > 0:
                     self.st = snap
-                    cut = self.seg(fn, ("cut", pos), pos, "cut")
-                    cut.height = len(self.st.stack)
+                    cut = self.pseg(pos)
                     self.finish(self.label_assign(cut, pos, len(self.st.stack), []))
-                    self.begin(cut, self.plain_state(fn, cut.height))
-                    self.worst = (0, 0, 0, 0)
-                    term = self.instr(pos, ins)
+                    return
                 self.st.ninstr += 1
                 pos += 1
                 continue
-            self.control(pos, ins)
-            pos += 1
-        if not self.dead:
-            self.do_return()
+            if term is True:
+                return
+            pos = term
+
+    def can_continue(self):
+        return self.budget > 0 and self.st.ninstr < self.opts.maxi // 2 and not self.over_limit()
+
+    def goto(self, tpos, h, vals):
+        st = self.st
+        if self.can_continue():
+            st.stack = st.stack[:h] + list(vals)
+            self.ctrl = [self.f.binfo[b] for b in self.f.encl[tpos]]
+            st.ninstr += 1
+            return tpos
+        self.finish(self.label_assign(self.pseg(tpos), tpos, h, vals))
+        return True
 
     def over_limit(self):
         o = self.opts
@@ -529,82 +555,44 @@ class Compiler:
         self.worst = (max(w[0], len(v.sql)), max(w[1], v.depth), max(w[2], v.heavy), max(w[3], v.pd))
         return v
 
-    def begin(self, seg, st):
-        self.cur = seg
-        self.st = st
-        self.dead = 0
-
     def control(self, pos, ins):
         op = ins[0]
         fn = self.f
-        if op in ("block", "loop", "if"):
-            np_, nr = blocktype_arity(self.mod, ins[1])
-            if self.dead:
-                return
-            if op == "if":
-                cond = self.st.stack.pop()
-            h = len(self.st.stack) - np_
-            c = Ctrl(op, h, np_, nr, pos, self.ends[pos], self.elses.get(pos))
-            self.ctrl.append(c)
-            if op == "block":
-                c.key = None
-                if pos in self.targeted:
-                    c.key = self.seg(fn, ("end", pos), self.ends[pos] + 1)
-                    c.key.height = h + nr
-            elif op == "loop":
-                c.key = self.seg(fn, ("loop", pos), pos + 1)
-                c.key.height = h + np_
-                params = self.st.stack[h:]
-                self.finish(self.label_assign(c.key, pos + 1, h, params))
-                self.begin(c.key, self.plain_state(fn, h + np_))
-            else:
-                c.key = self.seg(fn, ("end", pos), self.ends[pos] + 1)
-                c.key.height = h + nr
-                params = self.st.stack[h:]
+        st = self.st
+        if op in ("block", "loop"):
+            self.ctrl.append(fn.binfo[pos])
+            return pos + 1
+        if op == "if":
+            cond = st.stack.pop()
+            c = fn.binfo[pos]
+            params = st.stack[c.height:]
+            tpos = (c.els + 1) if c.els is not None else c.end + 1
+            if cond.const is not None:
+                if cond.const:
+                    self.ctrl.append(c)
+                    return pos + 1
                 if c.els is not None:
-                    es = self.seg(fn, ("else", pos), c.els + 1)
-                    es.height = h + np_
-                    tgt = es
-                    tpos = c.els + 1
-                else:
-                    tgt = c.key
-                    tpos = self.ends[pos] + 1
-                a = self.label_assign(tgt, tpos, h, params)
-                self.st.events.append(("exit", self.notb(cond), a))
-                c.else_live = True
-            return
+                    self.ctrl.append(c)
+                return self.goto(tpos, c.height, params)
+            a = self.label_assign(self.pseg(tpos), tpos, c.height, params)
+            st.events.append(("exit", self.notb(cond), a))
+            self.track(cond)
+            self.ctrl.append(c)
+            return pos + 1
         if op == "else":
-            c = self.ctrl[-1]
-            if not self.dead:
-                vals = self.st.stack[len(self.st.stack) - c.nr:] if c.nr else []
-                self.finish(self.label_assign(c.key, c.end + 1, c.height, vals))
-            if c.else_live:
-                es = self.seg(fn, ("else", c.idx), c.els + 1)
-                self.begin(es, self.plain_state(fn, es.height))
-            else:
-                self.dead = 1
-            return
-        if op == "end":
-            if not self.ctrl:
-                if not self.dead:
-                    self.do_return()
-                self.dead = 1
-                return
             c = self.ctrl.pop()
-            if c.kind == "loop":
-                return
-            if c.kind == "block" and c.key is None:
-                if self.dead:
-                    self.dead = 1
-                return
-            if not self.dead:
-                vals = self.st.stack[len(self.st.stack) - c.nr:] if c.nr else []
-                self.finish(self.label_assign(c.key, c.end + 1, c.height, vals))
-            if c.key.incoming:
-                self.begin(c.key, self.plain_state(fn, c.key.height))
-            else:
-                self.dead = 1
-            return
+            vals = st.stack[len(st.stack) - c.nr:] if c.nr else []
+            r = self.goto(c.end + 1, c.height, vals)
+            return None if r is True else r
+        if not self.ctrl:
+            self.do_return()
+            return None
+        c = self.ctrl.pop()
+        if c.kind != "loop" and self.budget <= 0 and (c.idx in self.targeted or c.kind == "if"):
+            vals = st.stack[len(st.stack) - c.nr:] if c.nr else []
+            self.finish(self.label_assign(self.pseg(pos + 1), pos + 1, c.height, vals))
+            return None
+        return pos + 1
 
     def notb(self, v):
         d = self.d
@@ -658,20 +646,17 @@ class Compiler:
             return None
         c = self.ctrl[-1 - lbl]
         if c.kind == "loop":
-            return c, c.key, c.idx + 1, c.np
-        if c.key is None:
-            c.key = self.seg(self.f, ("end", c.idx), c.end + 1)
-            c.key.height = c.height + c.nr
-        return c, c.key, c.end + 1, c.nr
+            return c.idx + 1, c.height, c.np
+        return c.end + 1, c.height, c.nr
 
     def branch_assign(self, lbl):
         t = self.label_target(lbl)
         if t is None:
             return self.ret_assign()
-        c, seg, tpos, ar = t
+        tpos, h, ar = t
         st = self.st
         vals = st.stack[len(st.stack) - ar:] if ar else []
-        return self.label_assign(seg, tpos, c.height, vals)
+        return self.label_assign(self.pseg(tpos), tpos, h, vals)
 
     def finish(self, final):
         seg = self.cur
@@ -719,7 +704,6 @@ class Compiler:
         else:
             cols["pc"] = pcv
         seg.cols = cols
-        self.dead = 1
 
     def cval(self, v):
         if v.blob:
@@ -798,14 +782,18 @@ class Compiler:
                 self.push(d.mk("(CASE WHEN %s THEN %s ELSE %s END)" % (d.bval(c), d.ival(a), d.ival(b)), [a, b, c]))
             return None
         if op == "br":
-            self.finish(self.branch_assign(ins[1]))
-            return True
+            t = self.label_target(ins[1])
+            if t is None:
+                self.do_return()
+                return True
+            tpos, h, ar = t
+            vals = st.stack[len(st.stack) - ar:] if ar else []
+            return self.goto(tpos, h, vals)
         if op == "br_if":
             c = self.pop()
             if c.const is not None:
                 if c.const:
-                    self.finish(self.branch_assign(ins[1]))
-                    return True
+                    return self.instr(pos, ("br", ins[1]))
                 return None
             a = self.branch_assign(ins[1])
             st.events.append(("exit", c, a))
@@ -1105,6 +1093,8 @@ class Compiler:
                 a[self.reg(ri)] = v
         for j, v in enumerate(args):
             a[self.reg(j)] = v
+        ckey = (fn.idx, ("cont", pos))
+        fresh = ckey not in self.segkeys
         cont = self.seg(fn, ("cont", pos), pos + 1, "cont")
         cont.saved = [(k, i) for k, i, _ in saved]
         cont.height = len(below)
@@ -1128,7 +1118,8 @@ class Compiler:
         for j in range(nr):
             cst.stack.append(self.regv(j))
         cst.cs = d.mk(d.cs_pop(cs0.sql, k + 1), [cs0])
-        self.begin(cont, cst)
+        if fresh:
+            self.work.append((cont, cst, pos + 1))
 
     def binop32(self, name, a, b):
         d = self.d
