@@ -86,7 +86,7 @@ PDMAX = {"sqlite": 22, "postgres": 400, "duckdb": 150}
 
 class Options:
     def __init__(self, tmax=6000, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None,
-                 dup=3.0):
+                 dup=0.25):
         self.dup = dup
         self.pdmax = pdmax
         self.tmax = tmax

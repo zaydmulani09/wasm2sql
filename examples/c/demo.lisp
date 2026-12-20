@@ -1,0 +1,7 @@
+(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+(define (map f l) (if (null? l) '() (cons (f (car l)) (map f (cdr l)))))
+(define (range a b) (if (< a b) (cons a (range (+ a 1) b)) '()))
+(map fib (range 0 10))
+(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))
+(fact 20)
+(let ((x 6) (y 7)) (* x y))

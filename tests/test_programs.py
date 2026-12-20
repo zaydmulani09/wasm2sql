@@ -1,0 +1,170 @@
+import argparse
+import base64
+import gzip
+import hashlib
+import os
+import sys
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import harness
+from harness import ROOT, Native
+from wasm2sql import api
+from wasm2sql.assemble import build, function_sql
+from wasm2sql.runner import connect
+
+def wasm_path(name):
+    return os.path.join(ROOT, "examples", "wasm", name)
+
+
+def run_buffer(db, path, export, data, out="blob"):
+    m = api.load(path)
+    c = api.compile_module(m, export, db.name)
+    buf = api.resolve_buffer(m, "BUF")
+    sql = build(c, input_sql=c.d.blob_lit(data), buf=buf, out=out, raw=True)
+    cols, rows = db.query(sql)
+    row = dict(zip(cols, rows[0]))
+    if out == "stdout":
+        return row["stdout"].encode()
+    v = row["output"]
+    return bytes(v) if not isinstance(v, str) else v.encode()
+
+
+def run_int(db, path, export, data):
+    m = api.load(path)
+    c = api.compile_module(m, export, db.name)
+    buf = api.resolve_buffer(m, "BUF")
+    sql = build(c, input_sql=c.d.blob_lit(data), buf=buf, out="int", raw=True)
+    cols, rows = db.query(sql)
+    return int(dict(zip(cols, rows[0]))["result"]) & 0xFFFFFFFF
+
+
+def run_stdout(db, path, export):
+    m = api.load(path)
+    c = api.compile_module(m, export, db.name)
+    sql = build(c, out="stdout", raw=True)
+    cols, rows = db.query(sql)
+    return dict(zip(cols, rows[0]))["stdout"].encode()
+
+
+def native_stdout(path, export, data=None):
+    with open(path, "rb") as f:
+        nat = Native(f.read())
+    if data is None:
+        return nat.call(export, [])[2]
+    wt = nat.wt
+    store = wt.Store(nat.engine)
+    linker = wt.Linker(nat.engine)
+    linker.define_wasi()
+    cfg = wt.WasiConfig()
+    import tempfile
+    out = tempfile.NamedTemporaryFile(delete=False)
+    out.close()
+    cfg.stdout_file = out.name
+    store.set_wasi(cfg)
+    inst = linker.instantiate(store, nat.module)
+    ex = inst.exports(store)
+    ex["memory"].write(store, data, ex["BUF"].value(store))
+    ex["run"](store, len(data))
+    with open(out.name, "rb") as fh:
+        res = fh.read()
+    os.unlink(out.name)
+    return res
+
+
+def gunzip_table(db, data_rows):
+    path = wasm_path("inflate.wasm")
+    m = api.load(path)
+    c = api.compile_module(m, "gunzip", db.name)
+    sql = function_sql(c, "gunzip", buf=api.resolve_buffer(m, "BUF"), out="text")
+    if db.name == "sqlite":
+        db.conn.executescript(sql)
+        db.conn.execute("DELETE FROM gunzip_args")
+        for blob in data_rows:
+            db.conn.execute("INSERT INTO gunzip_args(input) VALUES (?)", (blob,))
+        return [r[0] for r in db.conn.execute("SELECT output FROM gunzip")]
+    if db.name == "postgres":
+        db.conn.execute(sql)
+        db.conn.execute("DROP TABLE IF EXISTS w2s_blobs")
+        db.conn.execute("CREATE TABLE w2s_blobs(id int, data bytea)")
+        for i, blob in enumerate(data_rows):
+            db.conn.execute("INSERT INTO w2s_blobs VALUES (%s, %s)", (i, blob))
+        return [r[0] for r in db.conn.execute("SELECT gunzip(data) FROM w2s_blobs ORDER BY id").fetchall()]
+    db.conn.execute(sql)
+    db.conn.execute("DROP TABLE IF EXISTS w2s_blobs")
+    db.conn.execute("CREATE TABLE w2s_blobs(id int, data blob)")
+    for i, blob in enumerate(data_rows):
+        db.conn.execute("INSERT INTO w2s_blobs VALUES (?, ?)", [i, blob])
+    return [r[0] for r in db.conn.execute("SELECT gunzip(data) FROM w2s_blobs ORDER BY id").fetchall()]
+
+
+TEXTS = [b"", b"abc", b"The quick brown fox jumps over the lazy dog", bytes(range(256)) * 3,
+         b"wasm2sql " * 120]
+
+LISP_SMALL = b"""(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))
+(fact 15)
+(define (sq x) (* x x))
+(list (sq 3) (sq 12) (car '(a b c)))
+"""
+
+
+def cases():
+    out = []
+    for t in TEXTS:
+        out.append(("sha256 %d bytes" % len(t), lambda db, t=t: run_buffer(db, wasm_path("sha256.wasm"), "sha256_hex", t, "text"),
+                    hashlib.sha256(t).hexdigest().encode()))
+    for t in TEXTS[:4]:
+        out.append(("base64 encode %d bytes" % len(t), lambda db, t=t: run_buffer(db, wasm_path("base64.wasm"), "b64encode", t),
+                    base64.b64encode(t)))
+    out.append(("base64 decode", lambda db: run_buffer(db, wasm_path("base64.wasm"), "b64decode", base64.b64encode(TEXTS[3])), TEXTS[3]))
+    for t in TEXTS:
+        out.append(("crc32 %d bytes" % len(t), lambda db, t=t: run_int(db, wasm_path("crc32.wasm"), "crc32", t), zlib.crc32(t)))
+    out.append(("C printf via WASI", lambda db: run_stdout(db, wasm_path("hello.wasm"), "_start"),
+                native_stdout(wasm_path("hello.wasm"), "_start")))
+    out.append(("Lisp interpreter", lambda db: run_buffer(db, wasm_path("lisp.wasm"), "run", LISP_SMALL, "stdout"),
+                native_stdout(wasm_path("lisp.wasm"), "run", LISP_SMALL)))
+    blobs = [gzip.compress(TEXTS[2]), gzip.compress(TEXTS[4], 9), gzip.compress(" ".join(str(i * i) for i in range(300)).encode())]
+    out.append(("gunzip blobs stored in a table", lambda db: [x.encode("latin-1") if isinstance(x, str) else x for x in gunzip_table(db, blobs)],
+                [gzip.decompress(b) for b in blobs]))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default="sqlite,postgres,duckdb")
+    ap.add_argument("--only", default=None)
+    args = ap.parse_args()
+    results = {}
+    for dbname in args.db.split(","):
+        db = connect(dbname)
+        ok = fail = 0
+        for name, fn, expect in cases():
+            if args.only and args.only not in name:
+                continue
+            t = time.time()
+            try:
+                got = fn(db)
+            except Exception as e:
+                got = "error: %s" % str(e)[:300]
+            if isinstance(expect, list) and isinstance(got, list):
+                good = all(e is None or g == e for g, e in zip(got, expect)) and len(got) == len(expect)
+            else:
+                good = got == expect
+            if good:
+                ok += 1
+                print("ok   %-8s %-34s %.2fs" % (dbname, name, time.time() - t), flush=True)
+            else:
+                fail += 1
+                print("FAIL %-8s %-34s got %r expected %r" % (dbname, name, str(got)[:200], str(expect)[:200]), flush=True)
+        results[dbname] = (ok, fail)
+        db.close()
+    print()
+    for dbname, (ok, fail) in results.items():
+        print("%-10s %d passed, %d failed" % (dbname, ok, fail))
+    return 1 if any(f for _, f in results.values()) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
