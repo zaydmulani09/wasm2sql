@@ -32,6 +32,8 @@ def int_module(t):
         rt = "i32" if op in CMP else t
         lines.append('(func (export "u_%s") (param %s) (result %s) local.get 0 %s.%s)' % (op, t, rt, t, op))
         names.append("u_" + op)
+    lines.append('(func (export "clzshl") (param %s) (result %s) local.get 0 %s.clz local.get 0 %s.ctz %s.const 20 %s.shl %s.add %s.const 3 %s.shl)' % ((t,) * 9))
+    names.append("clzshl")
     if t == "i64":
         lines.append('(func (export "wrap") (param i64) (result i32) local.get 0 i32.wrap_i64)')
         lines.append('(func (export "ext_s") (param i32) (result i64) local.get 0 i64.extend_i32_s)')
@@ -216,3 +218,30 @@ CTRL_WAT = """(module
     (if (result i32) (i32.eqz (local.get $n)) (then (i32.const 0))
       (else (i32.add (local.get $n) (call $sumto (i32.sub (local.get $n) (i32.const 1)))))))
 )"""
+
+
+def float_module():
+    lines = ["(module"]
+    for t in ("f32", "f64"):
+        for op in ["add", "sub", "mul", "div", "min", "max", "copysign"]:
+            lines.append('(func (export "%s_%s") (param %s %s) (result %s) local.get 0 local.get 1 %s.%s)' % (t, op, t, t, t, t, op))
+        for op in ["eq", "ne", "lt", "gt", "le", "ge"]:
+            lines.append('(func (export "%s_%s") (param %s %s) (result i32) local.get 0 local.get 1 %s.%s)' % (t, op, t, t, t, op))
+        for op in ["abs", "neg", "ceil", "floor", "trunc", "nearest", "sqrt"]:
+            lines.append('(func (export "%s_%s") (param %s) (result %s) local.get 0 %s.%s)' % (t, op, t, t, t, op))
+        for it in ("i32", "i64"):
+            for sg in "su":
+                lines.append('(func (export "%s_conv_%s_%s") (param %s) (result %s) local.get 0 %s.convert_%s_%s)' % (t, it, sg, it, t, t, it, sg))
+                lines.append('(func (export "%s_trunc_%s_%s") (param %s) (result %s) local.get 0 %s.trunc_%s_%s)' % (it, t, sg, t, it, it, t, sg))
+                lines.append('(func (export "%s_tsat_%s_%s") (param %s) (result %s) local.get 0 %s.trunc_sat_%s_%s)' % (it, t, sg, t, it, it, t, sg))
+    lines.append('(func (export "promote") (param f32) (result f64) local.get 0 f64.promote_f32)')
+    lines.append('(func (export "demote") (param f64) (result f32) local.get 0 f32.demote_f64)')
+    lines.append('(func (export "reinterp") (param f64) (result i64) local.get 0 i64.reinterpret_f64)')
+    lines.append('''(func (export "poly") (param $x f64) (param $n i32) (result f64) (local $acc f64) (local $i i32)
+      (local.set $acc (f64.const 1))
+      (block $b (loop $l (br_if $b (i32.ge_u (local.get $i) (i32.and (local.get $n) (i32.const 7))))
+        (local.set $acc (f64.add (f64.mul (local.get $acc) (local.get $x)) (f64.const 0.5)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))
+      (f64.div (local.get $acc) (f64.sqrt (f64.add (f64.abs (local.get $x)) (f64.const 1)))))''')
+    lines.append(")")
+    return "\n".join(lines)

@@ -19,5 +19,8 @@ int main(void) {
         printf("%2d! = %lld\n", n * 4, f);
     }
     printf("%-8s|%8s|%#x|%c%c\n", "left", "right", 48879, 'o', 'k');
+    double x = 1.0;
+    for (int i = 0; i < 6; i++) x = 0.5 * (x + 2.0 / x);
+    printf("sqrt(2) ~ %.12f, pi ~ %.5f, %g, %e\n", x, 355.0 / 113.0, 1.0 / 3.0, 6.02214076e23);
     return 0;
 }

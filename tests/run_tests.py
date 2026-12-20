@@ -15,7 +15,7 @@ def suites(args):
     for t in ("i32", "i64"):
         text, names = spec_ops.int_module(t)
         out.append(("ops_" + t, text, names, args.inputs))
-    for name, text in (("memory", spec_ops.MEM_WAT), ("control", spec_ops.CTRL_WAT)):
+    for name, text in (("memory", spec_ops.MEM_WAT), ("control", spec_ops.CTRL_WAT), ("float", spec_ops.float_module())):
         out.append((name, text, None, args.inputs))
     if args.fuzz:
         import fuzz

@@ -32,7 +32,44 @@ def wat2wasm(text):
             return f.read()
 
 
+FSPECIAL32 = [0, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x00000001, 0x007FFFFF,
+              0x3F000000, 0x3FC00000, 0x40200000, 0x4F000000, 0xCF000000, 0x4F800000, 0x5F000000, 0xDF000000,
+              0x3EFFFFFF, 0x4B000001, 0x7F7FFFFF]
+FSPECIAL64 = [0, 1 << 63, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+              0x7FF8000000000000, 1, 0x000FFFFFFFFFFFFF, 0x3FE0000000000000, 0x3FF8000000000000, 0x4004000000000000,
+              0x41E0000000000000, 0xC1E0000000000000, 0x41F0000000000000, 0x43E0000000000000, 0xC3E0000000000000,
+              0x43F0000000000000, 0x3FDFFFFFFFFFFFFF, 0x4330000000000001, 0x7FEFFFFFFFFFFFFF, 0xC1E0000000200000]
+
+
+def rand_float(t, rng):
+    if t == "f32":
+        if rng.random() < 0.35:
+            v = rng.choice(FSPECIAL32)
+        elif rng.random() < 0.5:
+            v = struct.unpack("<I", struct.pack("<f", rng.uniform(-1e6, 1e6) * rng.choice([1, 1e-3, 1e3])))[0]
+        else:
+            v = rng.getrandbits(32)
+        return v - (1 << 32) if v >> 31 else v
+    if rng.random() < 0.35:
+        v = rng.choice(FSPECIAL64)
+    elif rng.random() < 0.5:
+        v = struct.unpack("<Q", struct.pack("<d", rng.uniform(-1e9, 1e9) * rng.choice([1, 1e-6, 1e6, 1e15])))[0]
+    else:
+        v = rng.getrandbits(64)
+    return v - (1 << 64) if v >> 63 else v
+
+
+def to_native(t, v):
+    if t == "f32":
+        return struct.unpack("<f", struct.pack("<I", v & 0xFFFFFFFF))[0]
+    if t == "f64":
+        return struct.unpack("<d", struct.pack("<Q", v & ((1 << 64) - 1)))[0]
+    return v
+
+
 def rand_val(t, rng):
+    if t in ("f32", "f64"):
+        return rand_float(t, rng)
     if t in ("i32", "f32"):
         if rng.random() < 0.4:
             v = rng.choice(SPECIAL32)
@@ -165,7 +202,7 @@ def compare_export(data, module, export, dbs, runner, ninputs=40, seed=1, fixed=
         inputs.append([rand_val(t, rng) for t in params])
     expect = []
     for a in inputs:
-        st, r, _, _, _, _ = nat.call(export, a)
+        st, r, _, _, _, _ = nat.call(export, [to_native(t, v) for t, v in zip(params, a)])
         expect.append((st, tuple(norm(t, v) for t, v in zip(results, r)) if st == "ok" else None))
     report = {}
     for db in dbs:

@@ -332,6 +332,18 @@ class Postgres(Dialect):
     def bitstr(self, a, n):
         return "(%s)::bit(%d)::text" % (a, n)
 
+    def i32_clz(self, a):
+        return "(32 - length(ltrim(%s, '0')))::int8" % self.bitstr(a, 32)
+
+    def i32_ctz(self, a):
+        return "(32 - length(rtrim(%s, '0')))::int8" % self.bitstr(a, 32)
+
+    def i64_clz(self, a):
+        return "(64 - length(ltrim(%s, '0')))::int8" % self.bitstr(a, 64)
+
+    def i64_ctz(self, a):
+        return "(64 - length(rtrim(%s, '0')))::int8" % self.bitstr(a, 64)
+
     def i32_popcnt(self, a):
         return "bit_count((%s)::bit(32))" % a
 
