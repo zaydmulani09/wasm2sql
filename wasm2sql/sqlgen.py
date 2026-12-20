@@ -287,7 +287,7 @@ class Postgres(Dialect):
     int8 = "::int8"
 
     def b2i(self, s):
-        return "(%s)::int8" % s
+        return "(%s)::int::int8" % s
 
     def shl(self, a, k):
         return "(%s << (%s)::int)" % (a, k)
@@ -417,7 +417,7 @@ class DuckDB(Dialect):
         return self.hwrap("CAST(%s AS HUGEINT) - %s" % (a, b))
 
     def i64_mul(self, a, b):
-        return self.hwrap("(%s * %s)" % (self.hu(a), self.hu(b)))
+        return self.hwrap("(CAST(%s AS HUGEINT) * %s)" % (a, b))
 
     def i32_mul(self, a, b, ca, cb):
         if cb is not None and cb < (1 << 31):

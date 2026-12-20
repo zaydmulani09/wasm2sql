@@ -110,7 +110,7 @@ def arg_sql(c, i, v):
     return "(%d)" % v if v < 0 else str(v)
 
 
-def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", raw=False, max_steps=None):
+def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", raw=False, max_steps=None, batch=None):
     d = c.d
     cols = columns(c)
     per = {}
@@ -149,6 +149,9 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
             regs[0] = ln
         else:
             raise ValueError("buffer mode needs an export taking (ptr, len) or (len)")
+    elif batch is not None:
+        for i in range(nparams):
+            regs[i] = "w2s_v.a%d" % i
     else:
         if len(args) != nparams:
             raise ValueError("export takes %d arguments, got %d" % (nparams, len(args)))
@@ -185,12 +188,22 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
     where = "pc >= 0"
     if max_steps:
         where += " AND n < %d" % max_steps
-    key = "w2s_k, " if d.name == "duckdb" else ""
+    key = "w2s_k, " if d.name == "duckdb" or batch is not None else ""
     head = "WITH RECURSIVE s(%s%s)" % (key, ", ".join(cols))
     if d.name == "duckdb":
         head += " USING KEY (w2s_k)"
-    body = "%s AS (\nSELECT %s%s\nUNION ALL\nSELECT %s%s\nFROM s WHERE %s\n)" % (
-        head, "0, " if key else "", ",\n".join(ivals), "w2s_k, " if key else "", ",\n".join(step), where)
+    src = ""
+    k0 = "0, "
+    if batch is not None:
+        rows = []
+        for j, a in enumerate(batch):
+            if len(a) != nparams:
+                raise ValueError("export takes %d arguments, got %d" % (nparams, len(a)))
+            rows.append("SELECT %d AS w2s_k%s" % (j, "".join(", %s AS a%d" % (arg_sql(c, i, v), i) for i, v in enumerate(a))))
+        src = "\nFROM (%s) w2s_v" % " UNION ALL ".join(rows)
+        k0 = "w2s_v.w2s_k, "
+    body = "%s AS (\nSELECT %s%s%s\nUNION ALL\nSELECT %s%s\nFROM s WHERE %s\n)" % (
+        head, k0 if key else "", ",\n".join(ivals), src, "w2s_k, " if key else "", ",\n".join(step), where)
     res = c.target.results
     outs = []
     for i, t in enumerate(res):
@@ -199,10 +212,13 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
     stdout = blob_to_text(d, reverse_blob(d, "o"))
     if raw:
         sel = outs + ["%s AS stdout" % stdout, "n AS steps", "pc"]
+        if batch is not None:
+            sel = ["w2s_k"] + sel
         if out in ("blob", "text", "hex") and buf is not None:
             sel.append("%s AS output" % output_expr(c, out, buf))
         last = "pc < 0 OR n >= %d" % max_steps if max_steps else "pc < 0"
-        return "%s\nSELECT %s FROM s WHERE %s" % (body, ", ".join(sel), last)
+        order = " ORDER BY w2s_k" if batch is not None else ""
+        return "%s\nSELECT %s FROM s WHERE %s%s" % (body, ", ".join(sel), last, order)
     if out == "stdout":
         extra, sel = split_lines(d, stdout)
         if extra:
