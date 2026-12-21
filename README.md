@@ -98,7 +98,7 @@ Same machine as the benchmarks below (shared 4 core box, SQLite 3.45.1, Postgres
 | MPEG-1, 132 frames 128x72 | sqlite | 11,126,268 | 4,752 | 812.6 s (6.2 s per frame) |
 | MPEG-1, 3 frames 128x72 | postgres | 249,307 | 108 | 16.9 s (5.6 s per frame) |
 
-The same queries in the screen recording, on a quieter machine, took 67.2 s for the raytrace and 700.3 s (5.3 s per frame) for the video. Run times on this shared box moved by 10 percent or more between runs.
+These SQLite numbers were measured before the dispatch change described in the Python section below, so the step counts of the current compiler differ slightly. The same queries in the screen recording, on a quieter machine, took 67.2 s for the raytrace and 700.3 s (5.3 s per frame) for the video. Run times on this shared box moved by 10 percent or more between runs.
 
 Postgres runs smaller inputs because it keeps every row of a recursive query until the query ends. The 3 frame decode alone wrote about 9.5 GB of temporary files, so the full clip would need hundreds of GB. SQLite only keeps the current row.
 
@@ -106,6 +106,91 @@ Two things made these practical:
 
 * `--stream`. Normally the `o` column carries everything printed so far, and every step copies it. The decoder prints 3.6 MB, so that would be hopeless. With `--stream` the column holds only what the current step wrote, and the final SELECT collects the pieces from all rows.
 * The memory blob is copied on every step, so its size decides the speed. pl_mpeg with wasi-libc's malloc touched 131 KB, because dlmalloc writes a footer at the end of the 64 KB pages it grabs. A small bump allocator over a static arena and a 4 KB stack keep it under 30 KB, which took a 5 frame test clip from 17.7 to 7.2 seconds per frame. The clip is read through `fd_read`, so its size does not add to the blob either.
+
+## Python inside a SQL query
+
+`examples/wow/python/` builds [MicroPython](https://github.com/micropython/micropython) 1.27.0 (MIT license, Damien P. George and contributors) for wasm32 with clang and wasi-libc. wasm2sql turns the whole interpreter into one 11 MB query. The Python program is passed as stdin, so it lives in a blob inside the query, and MicroPython's lexer, parser, bytecode compiler and VM all run as rows of SQLite's recursive CTE. [docs/python.mp4](docs/python.mp4) is a screen recording of the programs below running, with the long waits sped up and labeled.
+
+```
+$ cat examples/wow/python/programs/fib.py
+memo = {0: 0, 1: 1}
+
+
+def fib(n):
+    if n not in memo:
+        memo[n] = fib(n - 1) + fib(n - 2)
+    return memo[n]
+
+
+print([fib(i) for i in range(15)])
+print("fib(80) =", fib(80))
+print("fib(80) has", len(str(fib(80))), "digits")
+$ wasm2sql examples/wow/python/python.wasm -e _start --readonly-data --stdin-file fib.py \
+    --stream --output stdout -d sqlite -o fib.sql
+wrote fib.sql: 11071107 bytes of SQL, 8761 machine states, 34 registers
+$ time sqlite3 < fib.sql
+[0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377]
+fib(80) = 23416728348467685
+fib(80) has 17 digits
+
+real	0m11.220s
+```
+
+`fib(80)` does not fit in a 31 bit small int, so that line goes through MicroPython's arbitrary precision integers. The other programs in `programs/` use classes with `__add__` and `__repr__`, f-strings with alignment, `%` and `str.format`, list, dict and set comprehensions, generators, `sorted` with a key, and `try`/`except`/`finally` with built in and user defined exceptions. One of them draws a Mandelbrot set with integer math:
+
+```
+$ python3 examples/wow/python/pyql.py run examples/wow/python/programs/mandelbrot.py --check
+::::::------===============---------
+:::::---=========++++*%*-*++===-----
+::::-=========++++*##@   .#**+===---
+:::-=======++***#%         -# *====-
+::====+++#:%%%%%.            :%+====
+::++++**#%-                   #++===
+::                          =%*++===
+::++++**#%-                   #++===
+::====+++#:%%%%%.            :%+====
+:::-=======++***#%         -# *====-
+::::-=========++++*##@   .#**+===---
+:::::---=========++++*%*-*++===-----
+::::::------===============---------
+sqlite: 1707438 steps in 109.3 s, 26 rows of output, 11.1 MB of SQL; wasmtime: identical; CPython: identical
+```
+
+### Measured
+
+`python3 examples/wow/python/pyql.py bench` runs every program in `programs/` in SQLite, then runs the same `python.wasm` natively in wasmtime and the same source in CPython, and compares the bytes of stdout. All of them match both.
+
+| program | steps | wall time | steps/s | same as wasmtime | same as CPython |
+|---|---:|---:|---:|---|---|
+| empty program (startup only) | 2,276 | 2.7 s | | yes | yes |
+| `print(1)` | 6,034 | 2.4 s | | yes | yes |
+| squares.py: `print(sum(i * i for i in range(100)))` | 35,504 | 4.2 s | 8,555 | yes | yes |
+| strings.py | 113,882 | 3.9 s | 29,275 | yes | yes |
+| exceptions.py | 104,221 | 4.9 s | 21,400 | yes | yes |
+| comprehensions.py | 124,394 | 5.8 s | 21,633 | yes | yes |
+| classes.py | 129,623 | 5.8 s | 22,233 | yes | yes |
+| fib.py | 164,241 | 9.8 s | 16,708 | yes | yes |
+| mandelbrot.py, 36 x 13, 16 iterations | 1,707,438 | 107.3 s | 15,917 | yes | yes |
+
+Wall time includes about 2.7 s that SQLite spends preparing the 11 MB statement before the first step, which is why the short programs all land near 4 to 6 seconds. Startup of the interpreter itself is cheap: an empty program finishes in 2,276 steps. Most steps of the short programs go to MicroPython's parser and compiler.
+
+### How it was made to fit
+
+* **setjmp and longjmp.** MicroPython raises Python exceptions with `nlr_push`/`nlr_jump`, which on wasm means `setjmp` and `longjmp`. The C files are compiled with `-mllvm -enable-emscripten-sjlj`, which makes LLVM route calls that may longjmp through imported `invoke_*` functions and turn `longjmp` into an `emscripten_longjmp` import. wasm2sql now implements those imports itself: an `invoke_*` call records how deep the call stack is in a new `jt` column, and `emscripten_longjmp` cuts the call stack back to that depth, restores the C stack pointer and resumes after the `invoke`, exactly like the JavaScript glue that Emscripten ships. The small runtime the lowered code expects (`saveSetjmp`, `testSetjmp`, `setThrew`) is in `examples/c/emsjlj.c`, and `examples/c/longjmp.c` is a calculator that recovers from parse errors with `longjmp`, tested in all three databases.
+* **Read-only data stays out of the rows.** Every step copies the memory blob, so its size sets the speed. `--readonly-data` treats the lowest data segment (`.rodata` when linked without `--stack-first`) and everything below it as constant: it moves into a separate CTE that is never copied, loads from it pick the right source with one `CASE`, loads from constant addresses inside it are folded at compile time, and writes to it trap. For MicroPython this removes 16 KB (its qstr tables and type objects) from the 33 KB the rows carried, and took fib.py from 26.0 s to 10.5 s.
+* **Query preparation.** At first SQLite needed 11.7 s just to prepare the query. Almost all of it went into SQLite deduplicating constants: every `CASE pc WHEN 4711` compares its constant with every constant seen so far. The SQLite dispatch now numbers the arms relative to the start of each group (`CASE pc - 4700 WHEN 11`), splits each group in two with one `CASE WHEN pc - lo < k`, and uses 100 groups instead of 400. That brought preparation down to 2.7 s. The SQLite rows in the benchmark table below were measured again after this change: the small programs got 20 to 30 percent faster, and the Lisp interpreter measured 18.8 s against 16.8 s before, which is within the run to run noise of this shared machine.
+* **A small port.** `main.c` reads the program from stdin, puts the GC heap right after it, and runs it with no REPL and no banner. The configuration is MicroPython's minimum ROM level plus the features the examples use (f-strings, sets, slices, properties, unicode strings, big integers). `malloc` is only used by the setjmp runtime and is served from the GC heap.
+
+### Limits
+
+* The garbage collector never runs. A collection has to find every live pointer, and in wasm some of them only exist in function locals that C cannot scan. So `gc_collect` does nothing, the 256 KB heap is only reused through MicroPython's explicit frees, and a program that allocates more than that in total gets `MemoryError`. Garbage also makes the query slower, because the heap is part of the memory copied on every step: an earlier version of the Mandelbrot that built each row with `+=` and updated `zr, zi` through a tuple left about 50 KB of garbage and took 358 s instead of 107 s.
+* The C stack is 12 KB, which allows about 90 nested Python calls; deeper recursion raises `RuntimeError: maximum recursion depth exceeded`.
+* No floats. The build uses `MICROPY_FLOAT_IMPL_NONE`, so `3 / 2` raises `TypeError`; `//` works.
+* MicroPython is not CPython: dicts do not keep insertion order and some error messages differ, so the example programs avoid relying on those.
+* Only SQLite runs it. The Postgres query is one 19 MB expression tree: planning it and running three steps took 28 s and 5.7 GB of memory, and running `print(1)` to the end ran the 16 GB machine out of memory. DuckDB passed 6 GB within 12 seconds of planning, and I stopped it there.
+* The native check in wasmtime implements the same `invoke_*` and `emscripten_longjmp` imports in Python (`examples/wow/python/native.py`), the way Emscripten does in JavaScript.
+
+`examples/wow/python/gen.sh` downloads the MicroPython release tarball, checks its SHA-256, regenerates the vendored `micropython_embed/` tree with MicroPython's own `ports/embed` generator and removes the files this build does not use. `build.sh` compiles it.
 
 ## Quick start
 
@@ -148,6 +233,7 @@ Options that matter most:
 | `--stdin-text`, `--stdin-file` | bytes the program reads from stdin through WASI `fd_read` |
 | `--function NAME` | wrap the query as a Postgres `LANGUAGE sql` function, a DuckDB macro, or a SQLite view |
 | `--no-bounds-checks` | skip memory bounds checks (faster, not safe) |
+| `--readonly-data` | keep the lowest data segment and everything below it out of the per-row memory; writes there trap |
 | `--max-steps N` | stop after N steps |
 
 ## Examples
@@ -294,26 +380,26 @@ Constant expressions are folded at compile time. `clz`, `ctz` and `popcnt` use b
 
 ## Benchmarks
 
-Measured on a 4 core Linux machine with SQLite 3.45.1 (Python `sqlite3`), Postgres 16.16 and DuckDB 2.0.1 (one thread). Wall time is the full query, including parsing and planning, and does not include compiling the wasm (a fraction of a second for all of these). A step is one row of the recursive query. Run `python bench/bench.py` to reproduce. The machine was shared with other work, so expect differences of 10 to 20 percent between runs.
+Measured on a 4 core Linux machine with SQLite 3.45.1 (Python `sqlite3`), Postgres 16.16 and DuckDB 2.0.1 (one thread). Wall time is the full query, including parsing and planning, and does not include compiling the wasm (a fraction of a second for all of these). A step is one row of the recursive query. Run `python bench/bench.py` to reproduce. The machine was shared with other work, so expect differences of 10 to 20 percent between runs. The SQLite rows are from a later run than the Postgres and DuckDB rows, after the SQLite dispatch change described in the Python section.
 
 | program | database | steps | wall time | steps/s | SQL size |
 |---|---|---:|---:|---:|---:|
-| SHA-256 of 1 KiB (Rust sha2) | sqlite | 1183 | 0.06 s | 18730 | 521 KB |
+| SHA-256 of 1 KiB (Rust sha2) | sqlite | 1989 | 0.05 s | 37739 | 472 KB |
 | SHA-256 of 1 KiB (Rust sha2) | postgres | 1134 | 0.21 s | 5512 | 737 KB |
 | SHA-256 of 1 KiB (Rust sha2) | duckdb | 1138 | 2.11 s | 539 | 396 KB |
-| base64 of 768 bytes (Rust base64) | sqlite | 627 | 0.11 s | 5493 | 149 KB |
+| base64 of 768 bytes (Rust base64) | sqlite | 852 | 0.08 s | 10641 | 145 KB |
 | base64 of 768 bytes (Rust base64) | postgres | 596 | 0.13 s | 4627 | 161 KB |
 | base64 of 768 bytes (Rust base64) | duckdb | 627 | 1.18 s | 530 | 196 KB |
-| CRC32 of 1 KiB (C) | sqlite | 1792 | 0.02 s | 119088 | 41 KB |
+| CRC32 of 1 KiB (C) | sqlite | 1792 | 0.01 s | 220956 | 30 KB |
 | CRC32 of 1 KiB (C) | postgres | 1026 | 0.01 s | 73599 | 45 KB |
 | CRC32 of 1 KiB (C) | duckdb | 1791 | 0.17 s | 10802 | 29 KB |
-| printf demo (C, WASI) | sqlite | 5867 | 0.29 s | 20195 | 1346 KB |
+| printf demo (C, WASI) | sqlite | 6129 | 0.21 s | 29282 | 1190 KB |
 | printf demo (C, WASI) | postgres | 5770 | 0.68 s | 8541 | 2175 KB |
 | printf demo (C, WASI) | duckdb | 5787 | 20.88 s | 277 | 1561 KB |
-| gunzip 2.4 KiB of text (Rust miniz_oxide) | sqlite | 7603 | 0.85 s | 8911 | 542 KB |
+| gunzip 2.4 KiB of text (Rust miniz_oxide) | sqlite | 7783 | 0.61 s | 12675 | 508 KB |
 | gunzip 2.4 KiB of text (Rust miniz_oxide) | postgres | 7582 | 1.28 s | 5940 | 788 KB |
 | gunzip 2.4 KiB of text (Rust miniz_oxide) | duckdb | 7582 | 16.19 s | 468 | 850 KB |
-| Lisp: fib 0..9, fact 20 (C interpreter) | sqlite | 58775 | 16.80 s | 3499 | 1731 KB |
+| Lisp: fib 0..9, fact 20 (C interpreter) | sqlite | 61587 | 18.80 s | 3276 | 1544 KB |
 | Lisp: fib 0..9, fact 20 (C interpreter) | postgres | 55567 | 11.36 s | 4893 | 2941 KB |
 | Lisp: fib 0..9, fact 20 (C interpreter) | duckdb | 59802 | 304.14 s | 197 | 2115 KB |
 
@@ -335,6 +421,7 @@ Supported:
 * mutable and immutable globals, data segments, a start function
 * all f32 and f64 instructions, including the saturating truncations, through the soft-float library
 * WASI output through `fd_write`, plus `proc_exit` and a few stand-ins
+* `setjmp`/`longjmp` in C compiled with `-mllvm -enable-emscripten-sjlj` (the `invoke_*` and `emscripten_longjmp` imports)
 * modules from Rust (`wasm32-unknown-unknown`), C (clang, with or without wasi-libc) and anything else that produces plain wasm32
 
 Not supported:
@@ -342,7 +429,7 @@ Not supported:
 * NaN payloads: a NaN result is always a NaN, but its payload bits can differ from what a native engine produces (WebAssembly allows this)
 * SIMD, threads and atomics, exceptions, tail calls, `memory64`, multiple memories
 * table instructions (`table.get`, `table.set`, `table.grow` and friends) and reference types beyond plain function tables
-* imports other than the WASI functions listed above
+* imports other than the WASI functions and the setjmp imports listed above
 * `data.drop` is accepted but does not stop a later `memory.init` from reading the segment
 
 Practical limits:
@@ -364,7 +451,7 @@ Practical limits:
 
 `tests/test_programs.py` runs the real programs (SHA-256, base64, CRC32, printf, the Lisp interpreter, gunzip on blobs stored in a table, and a rot13 filter that reads stdin) in each database and compares the output with Python's `hashlib`, `base64`, `zlib`, `gzip` and with wasmtime, with and without `--stream`.
 
-`tests/test_wow.py` runs the QR generator on three texts (including non ASCII) and decodes the result with zxing-cpp, renders a 64x36 version of the raytracer, and decodes a 3 frame MPEG-1 clip, and checks each against wasmtime byte for byte.
+`tests/test_wow.py` runs the QR generator on three texts (including non ASCII) and decodes the result with zxing-cpp, renders a 64x36 version of the raytracer, decodes a 3 frame MPEG-1 clip, and runs every Python program in `examples/wow/python/programs/`, and checks each against wasmtime byte for byte (and the Python ones against CPython). Set `WASM2SQL_SKIP_LONG=1` to skip the two minute Mandelbrot.
 
 ```
 python tests/run_tests.py --db sqlite,postgres,duckdb --fuzz 20

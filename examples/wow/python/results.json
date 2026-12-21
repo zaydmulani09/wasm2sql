@@ -1,0 +1,58 @@
+[
+ {
+  "program": "classes.py",
+  "db": "sqlite",
+  "steps": 129623,
+  "seconds": 5.83,
+  "wasmtime": true,
+  "cpython": true
+ },
+ {
+  "program": "comprehensions.py",
+  "db": "sqlite",
+  "steps": 124394,
+  "seconds": 5.75,
+  "wasmtime": true,
+  "cpython": true
+ },
+ {
+  "program": "exceptions.py",
+  "db": "sqlite",
+  "steps": 104221,
+  "seconds": 4.87,
+  "wasmtime": true,
+  "cpython": true
+ },
+ {
+  "program": "fib.py",
+  "db": "sqlite",
+  "steps": 164241,
+  "seconds": 9.83,
+  "wasmtime": true,
+  "cpython": true
+ },
+ {
+  "program": "mandelbrot.py",
+  "db": "sqlite",
+  "steps": 1707438,
+  "seconds": 107.27,
+  "wasmtime": true,
+  "cpython": true
+ },
+ {
+  "program": "squares.py",
+  "db": "sqlite",
+  "steps": 35504,
+  "seconds": 4.15,
+  "wasmtime": true,
+  "cpython": true
+ },
+ {
+  "program": "strings.py",
+  "db": "sqlite",
+  "steps": 113882,
+  "seconds": 3.89,
+  "wasmtime": true,
+  "cpython": true
+ }
+]

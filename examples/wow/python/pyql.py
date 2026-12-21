@@ -91,6 +91,7 @@ def main():
     b = sub.add_parser("bench")
     b.add_argument("files", nargs="*")
     b.add_argument("--db", default="sqlite")
+    b.add_argument("--json", default=None)
     sh = sub.add_parser("show")
     sh.add_argument("file")
     sh.add_argument("--speed", default=os.environ.get("W2S_SPEED", "1"))
@@ -119,6 +120,11 @@ def main():
         rows.append((os.path.basename(path), args.db, res.steps, res.seconds, same, cp))
         print("| %s | %s | %s | %.1f s | %s | %s |" % (
             rows[-1][0], args.db, format(res.steps, ","), res.seconds, "yes" if same else "NO", "yes" if cp else "NO"), flush=True)
+    if args.json:
+        import json
+        with open(args.json, "w") as f:
+            json.dump([{"program": r[0], "db": r[1], "steps": r[2], "seconds": round(r[3], 2), "wasmtime": r[4],
+                        "cpython": r[5]} for r in rows], f, indent=1)
     return 0 if all(r[4] and r[5] for r in rows) else 1
 
 
