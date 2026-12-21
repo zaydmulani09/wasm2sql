@@ -62,7 +62,7 @@ class Seg:
 
 
 class State:
-    __slots__ = ("locals", "stack", "glob", "m", "ml", "ms", "out", "cs", "events", "stores", "ninstr", "dirty")
+    __slots__ = ("locals", "stack", "glob", "m", "ml", "ms", "out", "ip", "cs", "events", "stores", "ninstr", "dirty")
 
     def copy(self):
         s = State()
@@ -73,6 +73,7 @@ class State:
         s.ml = self.ml
         s.ms = self.ms
         s.out = self.out
+        s.ip = self.ip
         s.cs = self.cs
         s.events = list(self.events)
         s.stores = list(self.stores)
@@ -87,7 +88,8 @@ TMAX = {"sqlite": 6000, "postgres": 6000, "duckdb": 2000}
 
 class Options:
     def __init__(self, tmax=None, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None,
-                 dup=0.25):
+                 dup=0.25, stream=False):
+        self.stream = stream
         self.dup = dup
         self.pdmax = pdmax
         self.tmax = tmax
@@ -130,6 +132,8 @@ class Compiler:
         self.d = DIALECTS[dialect]()
         self.dname = dialect
         self.opts = opts or Options()
+        if self.opts.stream and dialect == "duckdb":
+            raise CompileError("streamed output needs sqlite or postgres; DuckDB keeps only the last row of the recursion")
         self.export = export
         self.buffer = buffer
         self.fns = {}
@@ -140,6 +144,7 @@ class Compiler:
         self.warnings = []
         self.float_ops = set()
         self.uses_out = False
+        self.uses_in = False
         mem = module.mems[0] if module.mems else None
         self.has_mem = mem is not None
         if mem is not None:
@@ -251,6 +256,8 @@ class Compiler:
             return 3, 0
         if op == "@out":
             return 2, 0
+        if op == "@in":
+            return 2, 1
         if op == "memory.grow":
             return 1, 1
         if op == "table.grow":
@@ -396,7 +403,8 @@ class Compiler:
         st.m = d.col("m", blob=True)
         st.ml = d.col("ml")
         st.ms = d.const(self.init_pages) if self.ms_const else d.col("ms")
-        st.out = d.col("o", blob=True)
+        st.out = d.mk(d.blob_lit(b""), [], blob=True) if self.opts.stream else d.col("o", blob=True)
+        st.ip = d.col("ip")
         st.cs = d.col("cs")
         st.events = []
         st.stores = []
@@ -617,6 +625,7 @@ class Compiler:
         if not self.ms_const:
             a["ms"] = st.ms
         a["o"] = st.out
+        a["ip"] = st.ip
         if "cs" not in skip:
             a["cs"] = st.cs
 
@@ -680,6 +689,8 @@ class Compiler:
             if name == "pc":
                 continue
             same = d.col(name)
+            if name == "o" and self.opts.stream:
+                same = d.mk(d.blob_lit(b""), [], blob=True)
             arms = []
             for e in events:
                 if e[0] == "exit":
@@ -874,8 +885,29 @@ class Compiler:
             self.uses_out = True
             self.bounds(ptr, ln)
             chunk = d.readrange(st.m.sql, st.ml.sql, d.ival(ptr), d.ival(ln))
-            st.out = self.track(d.mk(d.cat(chunk, st.out.sql), [st.m, st.ml, ptr, ln, st.out], blob=True))
+            if self.opts.stream and st.out.sql == d.blob_lit(b""):
+                st.out = self.track(d.mk(chunk, [st.m, st.ml, ptr, ln], blob=True))
+            else:
+                st.out = self.track(d.mk(d.cat(chunk, st.out.sql), [st.m, st.ml, ptr, ln, st.out], blob=True))
             st.stores.append(None)
+            return None
+        if op == "@in":
+            ln = self.pop()
+            ptr = self.pop()
+            self.uses_in = True
+            self.bounds(ptr, ln)
+            inb = "(SELECT w2s_b FROM w2s_in)"
+            inn = "(SELECT w2s_n FROM w2s_in)"
+            lo = "min" if d.name == "sqlite" else "least"
+            avail = self.track(d.mk("%s(%s, %s - %s)" % (lo, d.ival(ln), inn, st.ip.sql), [ln, st.ip]))
+            chunk = d.readrange(inb, inn, st.ip.sql, avail.sql)
+            mcol = st.m.col is not None
+            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(ptr), avail.sql, chunk)
+            st.m = self.track(d.mk(newm, [st.m, st.ml, ptr, avail, st.ip], heavy=1, blob=True))
+            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(ptr), avail.sql)), [st.ml, ptr, avail]))
+            st.ip = self.track(d.mk("(%s + %s)" % (st.ip.sql, avail.sql), [st.ip, avail]))
+            st.stores.append(None)
+            self.push(avail)
             return None
         if op == "memory.size":
             self.push(st.ms)

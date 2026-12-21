@@ -74,6 +74,54 @@ def native_stdout(path, export, data=None):
     return res
 
 
+def run_stdin(db, path, data, stream=False):
+    from wasm2sql.compiler import Options
+    m = api.load(path)
+    c = api.compile_module(m, "_start", db.name, Options(stream=stream))
+    sql = build(c, out="stdout", raw=True, stdin=data)
+    cols, rows = db.query(sql)
+    v = dict(zip(cols, rows[0]))["stdout"]
+    return bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else v.encode()
+
+
+def run_stream_chunks(db, path):
+    from wasm2sql.compiler import Options
+    m = api.load(path)
+    c = api.compile_module(m, "_start", db.name, Options(stream=True))
+    cols, rows = db.query(build(c, out="chunks"))
+    rows = sorted(rows, key=lambda r: int(r[0]))
+    return b"".join(bytes(r[1]) for r in rows if r[1] is not None)
+
+
+def native_stdin(path, data):
+    import tempfile
+    with open(path, "rb") as f:
+        nat = Native(f.read())
+    wt = nat.wt
+    store = wt.Store(nat.engine)
+    linker = wt.Linker(nat.engine)
+    linker.define_wasi()
+    cfg = wt.WasiConfig()
+    out = tempfile.NamedTemporaryFile(delete=False)
+    out.close()
+    inp = tempfile.NamedTemporaryFile(delete=False)
+    inp.write(data)
+    inp.close()
+    cfg.stdout_file = out.name
+    cfg.stdin_file = inp.name
+    store.set_wasi(cfg)
+    inst = linker.instantiate(store, nat.module)
+    try:
+        inst.exports(store)["_start"](store)
+    except wt.ExitTrap:
+        pass
+    with open(out.name, "rb") as fh:
+        res = fh.read()
+    os.unlink(out.name)
+    os.unlink(inp.name)
+    return res
+
+
 def gunzip_table(db, data_rows):
     path = wasm_path("inflate.wasm")
     m = api.load(path)
@@ -110,7 +158,10 @@ LISP_SMALL = b"""(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))
 """
 
 
-def cases():
+STDIN_TEXTS = [b"", b"Hello, Database!\n", bytes(range(32, 127)) * 40]
+
+
+def cases(dbname="sqlite"):
     out = []
     for t in TEXTS:
         out.append(("sha256 %d bytes" % len(t), lambda db, t=t: run_buffer(db, wasm_path("sha256.wasm"), "sha256_hex", t, "text"),
@@ -128,6 +179,14 @@ def cases():
     blobs = [gzip.compress(TEXTS[2]), gzip.compress(TEXTS[4], 9), gzip.compress(" ".join(str(i * i) for i in range(300)).encode())]
     out.append(("gunzip blobs stored in a table", lambda db: [x.encode("latin-1") if isinstance(x, str) else x for x in gunzip_table(db, blobs)],
                 [gzip.decompress(b) for b in blobs]))
+    rot = wasm_path("rot13.wasm")
+    for t in STDIN_TEXTS if dbname != "duckdb" else STDIN_TEXTS[:2]:
+        out.append(("stdin via fd_read, %d bytes" % len(t), lambda db, t=t: run_stdin(db, rot, t), native_stdin(rot, t)))
+    if dbname != "duckdb":
+        t = STDIN_TEXTS[2]
+        out.append(("stdin, streamed stdout", lambda db, t=t: run_stdin(db, rot, t, True), native_stdin(rot, t)))
+        out.append(("streamed printf chunks", lambda db: run_stream_chunks(db, wasm_path("hello.wasm")),
+                    native_stdout(wasm_path("hello.wasm"), "_start")))
     return out
 
 
@@ -140,7 +199,7 @@ def main():
     for dbname in args.db.split(","):
         db = connect(dbname)
         ok = fail = 0
-        for name, fn, expect in cases():
+        for name, fn, expect in cases(dbname):
             if args.only and args.only not in name:
                 continue
             t = time.time()

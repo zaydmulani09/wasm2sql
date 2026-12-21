@@ -16,10 +16,23 @@ def common_args(p):
     p.add_argument("--export", "-e", required=True, help="exported function to call")
     p.add_argument("--buffer", help="address (number or exported global) where an input blob is placed")
     p.add_argument("--input", choices=["blob", "text"], default=None, help="how the input argument is given")
-    p.add_argument("--output", choices=["int", "stdout", "blob", "text", "hex", "none"], default=None)
+    p.add_argument("--output", choices=["int", "stdout", "chunks", "blob", "text", "hex", "none"], default=None)
+    p.add_argument("--stream", action="store_true",
+                   help="keep only the bytes written in each step in the row, so long outputs stay cheap (sqlite, postgres)")
     p.add_argument("--no-bounds-checks", action="store_true", help="skip memory bounds checks (faster)")
     p.add_argument("--max-pages", type=int, default=None, help="limit memory.grow to this many pages")
     p.add_argument("--max-steps", type=int, default=None, help="stop after this many steps")
+    p.add_argument("--stdin-text", help="text the program reads from stdin (WASI fd_read)")
+    p.add_argument("--stdin-file", help="file whose bytes the program reads from stdin (WASI fd_read)")
+
+
+def stdin_of(args):
+    if args.stdin_file is not None:
+        with open(args.stdin_file, "rb") as f:
+            return f.read()
+    if args.stdin_text is not None:
+        return args.stdin_text.encode()
+    return None
 
 
 def default_output(args, c):
@@ -41,7 +54,9 @@ def parse_value(t, s):
 
 
 def opts_from(args):
-    return Options(bounds=not args.no_bounds_checks, max_pages=args.max_pages)
+    if args.output == "chunks" and not args.stream:
+        raise ValueError("--output chunks needs --stream")
+    return Options(bounds=not args.no_bounds_checks, max_pages=args.max_pages, stream=args.stream)
 
 
 def cmd_compile(argv):
@@ -67,7 +82,8 @@ def cmd_compile(argv):
         else:
             kind = args.input or "blob"
         vals = [parse_value(t, v) for t, v in zip(c.target.params, args.args)]
-        sql = build(c, args=vals, input_sql=input_sql, input_kind=kind, buf=buf, out=out, max_steps=args.max_steps)
+        sql = build(c, args=vals, input_sql=input_sql, input_kind=kind, buf=buf, out=out, max_steps=args.max_steps,
+                    stdin=stdin_of(args))
     sql += ";\n"
     for w in c.warnings:
         print("warning: " + w, file=sys.stderr)
@@ -108,7 +124,7 @@ def cmd_run(argv):
         kind = "blob"
     vals = [parse_value(t, v) for t, v in zip(c.target.params, args.args)]
     sql = build(c, args=vals, input_sql=input_sql, input_kind=kind, buf=buf, out=out, raw=True,
-                max_steps=args.max_steps)
+                max_steps=args.max_steps, stdin=stdin_of(args))
     t1 = time.perf_counter()
     db = connect(args.db, args.pg)
     t2 = time.perf_counter()
@@ -121,8 +137,11 @@ def cmd_run(argv):
     if row.get("pc") is not None and int(row["pc"]) >= 0:
         print("stopped after %s steps without finishing" % row["steps"], file=sys.stderr)
         return 2
-    if out == "stdout" or row.get("stdout"):
-        sys.stdout.write(row["stdout"] or "")
+    so = row.get("stdout")
+    if isinstance(so, (bytes, bytearray, memoryview)):
+        so = bytes(so).decode("utf-8", "replace")
+    if out in ("stdout", "chunks") or so:
+        sys.stdout.write(so or "")
     if out in ("blob", "text", "hex"):
         v = row.get("output")
         if isinstance(v, (bytes, bytearray, memoryview)):
