@@ -7,3 +7,5 @@ build/
 examples/*/target/
 /tmp/
 node_modules/
+examples/wow/out/
+docs/wow.cast

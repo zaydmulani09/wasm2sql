@@ -35,7 +35,11 @@ jobs:
         run: python tests/run_tests.py --db sqlite,postgres,duckdb --inputs 10 --fuzz 20
       - name: Real programs
         run: python tests/test_programs.py --db sqlite,postgres,duckdb
+      - name: Wow pack (QR code, raytracer, MPEG-1 decoder)
+        run: python tests/test_wow.py --db sqlite,postgres --video-db sqlite
       - name: CLI smoke test
         run: |
           wasm2sql examples/wasm/sha256.wasm -e sha256_hex --buffer BUF --input-text abc -d sqlite -o /tmp/q.sql
           sqlite3 :memory: < /tmp/q.sql
+          wasm2sql examples/wasm/rot13.wasm -e _start --stdin-text 'Uryyb' -d sqlite -o /tmp/r.sql
+          sqlite3 :memory: < /tmp/r.sql

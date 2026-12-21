@@ -12,7 +12,7 @@ authors = [{ name = "Zayd Mulani" }]
 requires-python = ">=3.9"
 
 [project.optional-dependencies]
-test = ["wasmtime", "duckdb", "psycopg[binary]"]
+test = ["wasmtime", "duckdb", "psycopg[binary]", "pillow", "zxing-cpp"]
 
 [project.scripts]
 wasm2sql = "wasm2sql.__main__:main"
