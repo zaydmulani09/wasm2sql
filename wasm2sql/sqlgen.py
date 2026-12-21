@@ -258,6 +258,10 @@ class SQLite(Dialect):
         return "json_extract('{}', 'wasm trap: %s' || substr(n, 1, 0))" % msg
 
     def load(self, m, ml, ea, n):
+        if n == 8:
+            hi = "json_extract('0x0' || hex(substr(%s, -(%s + 8), 4)), '$')" % (m, ea)
+            lo = "json_extract('0x0' || hex(substr(%s, -(%s + 4), 4)), '$')" % (m, ea)
+            return "((%s << 32) | %s)" % (hi, lo)
         return "json_extract('0x0' || hex(substr(%s, -(%s + %d), %d)), '$')" % (m, ea, n, n)
 
     def store(self, m, mcol, ml, ea, n, byts):
