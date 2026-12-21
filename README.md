@@ -14,7 +14,7 @@ your code (Rust, C, Zig, ...) -> .wasm -> wasm2sql -> one WITH RECURSIVE query
 
 The generated query is a small virtual machine written as a recursive common table expression. Each row is one machine state: a program counter, a set of registers, the linear memory as a blob, and a call stack. Each recursive step runs a whole stretch of compiled code at once. When the program returns, the final row holds the result.
 
-It handles i32 and i64 arithmetic with exact wrapping, signed and unsigned division with traps, shifts, rotates, clz, ctz and popcnt, every load and store width, `memory.grow`, `memory.fill` and `memory.copy`, globals, `br_table`, direct and indirect calls, recursion and multi-value blocks. f32 and f64 work too, bit exact, through a soft-float library that is compiled to wasm and linked into your module. WASI `fd_write` is emulated, so a C program that calls `printf` prints into a column and its stdout comes back as rows.
+It handles i32 and i64 arithmetic with exact wrapping, signed and unsigned division with traps, shifts, rotates, clz, ctz and popcnt, every load and store width, `memory.grow`, `memory.fill` and `memory.copy`, globals, `br_table`, direct and indirect calls, recursion and multi-value blocks. f32 and f64 work too, bit exact, through a soft-float library that is compiled to wasm and linked into your module. WASI `fd_write` is emulated, so a C program that calls `printf` prints into a column and its stdout comes back as rows, and `fd_read` reads stdin from a blob you pass in.
 
 Some uses:
 
@@ -23,6 +23,89 @@ Some uses:
 * ship a "function" as a single `.sql` file that works on SQLite, DuckDB and Postgres
 
 It is slow compared to native code (see the benchmarks), so it fits small, important pieces of logic, not bulk number crunching.
+
+## Things that run inside a SQL query
+
+`examples/wow/` has three bigger C programs: a QR code generator, a raytracer and an MPEG-1 video decoder. Each one is compiled to wasm with clang, turned into one query, and run by SQLite (and Postgres where noted). Every output below came out of a database, and each one is compared byte for byte with the same `.wasm` run natively in wasmtime. [docs/wow.mp4](docs/wow.mp4) is a screen recording of all three running, under 2 minutes long, with the long waits sped up and labeled.
+
+### A QR code
+
+<img src="docs/wow/qr.png" width="180" alt="QR code made by SQLite">
+
+`qr.c` calls [qrcodegen](https://github.com/nayuki/QR-Code-generator) by Project Nayuki (MIT license, vendored in `examples/wow/vendor/`) and prints the code with half block characters, one `write` per line. With `--stream` every line becomes one row:
+
+```
+$ wasm2sql examples/wow/qr.wasm -e run --buffer BUF --input-text 'https://github.com/zaydmulani09/wasm2sql' \
+    --output stdout --stream -d sqlite -o qr.sql
+$ sqlite3 < qr.sql
+█████████████████████████████████
+██ ▄▄▄▄▄ █▀ █▄  ██ ▄▄█▀█ ▄▄▄▄▄ ██
+██ █   █ █ █▄█▄▀█  ▀▄▀██ █   █ ██
+██ █▄▄▄█ ██▄ ▀█▀▄█ ▄▄▄ █ █▄▄▄█ ██
+██▄▄▄▄▄▄▄█ █ █ █ ▀▄█▄█▄█▄▄▄▄▄▄▄██
+██ ▀▀▀█▀▄█  ▄█ ▄▄ ▄▄█▀█ ▄▀▀▄  ███
+██▄▄▀█ ▀▄▄▀ ▄▀▄█▀▄▄██▀█▀██▄▀█████
+███▀ ▄  ▄▄▀▄█▄█▀█  ▀▀▀▀█  ▀██▀ ██
+███▄  ▀▄▄ ▀ ▄▀▀█  ▄█▀▀▄▄█▀ ▄ █▀██
+██  ▀█▀▄▄▄▄██ ▄▀█  ▄▀ █▄▀ ▀▄ ▀▀██
+██ ▄▀ ▀▀▄ ▀▄ ▄█▀█ ▀▄▄▄▀█▀█▄▄██▄██
+██▄█▄▄█▄▄█▀▄  ██ ▀▀ ▀▄ ▄▄▄ ▀▄▄▄██
+██ ▄▄▄▄▄ ██▀▀█▄█▀▄▄▄▀  █▄█ ▄▄████
+██ █   █ ██▀ ▀▀  ▀█▀▀   ▄▄▄ ▀▄▀██
+██ █▄▄▄█ ███▄▀▄▄▀▄▀█▄▄▄▄  ▄  ▄▀██
+██▄▄▄▄▄▄▄█▄▄▄█▄▄▄▄▄▄▄▄██▄▄▄█▄████
+█████████████████████████████████
+$ sqlite3 < qr.sql | python3 examples/wow/qrdecode.py
+decoded with zxing-cpp: https://github.com/zaydmulani09/wasm2sql
+```
+
+The PNG above is drawn from those 17 rows, and the tests decode it with zxing-cpp and compare the text.
+
+### A raytraced image
+
+<img src="docs/wow/raytrace.png" width="640" alt="raytraced spheres rendered by SQLite">
+
+`raytrace.c` is about 200 lines of integer only C in 16.16 fixed point: four spheres, a checkered plane, one light with shadows, specular highlights and two bounces of reflection. It writes a PPM to stdout, one `write` per scanline, so the query returns a header row followed by 180 rows of pixels. The image above is exactly what SQLite returned, converted to PNG.
+
+```
+$ wasm2sql examples/wow/raytrace.wasm -e _start --stream --output chunks -d sqlite -o rt.sql
+$ python3 examples/wow/show.py raytrace rt.sql --out rt.png --check examples/wow/raytrace.wasm
+```
+
+`show.py` runs the query with Python's `sqlite3` module, draws each row in the terminal as it arrives, saves the PNG and runs the same wasm in wasmtime to compare.
+
+### MPEG-1 video
+
+<img src="docs/wow/video.gif" width="384" alt="Big Buck Bunny frames decoded by SQLite">
+
+`mpeg.c` is a 90 line driver around [pl_mpeg](https://github.com/phoboslab/pl_mpeg) by Dominic Szablewski (MIT license, vendored). The clip is the first 5.3 seconds (132 frames) of [Big Buck Bunny](https://peach.blender.org/) (c) Blender Foundation, CC BY 3.0, scaled to 128x72 and encoded as MPEG-1 with I and P frames by `examples/wow/make_clip.sh`. The decoder reads the clip from stdin, and stdin is a blob inside the query. Each decoded frame is converted to RGB and written two scanlines at a time, so the query returns 36 rows per frame. The GIF above is built from the 4,752 rows SQLite returned.
+
+```
+$ wasm2sql examples/wow/mpeg.wasm -e _start --stdin-file examples/wow/clip.m1v --stream --output chunks -d sqlite -o video.sql
+$ python3 examples/wow/show.py video video.sql --clip examples/wow/clip.m1v --check examples/wow/mpeg.wasm --mp4 video.mp4
+```
+
+### Measured
+
+Same machine as the benchmarks below (shared 4 core box, SQLite 3.45.1, Postgres 16.16). `python3 examples/wow/wow.py all --db sqlite` reproduces the SQLite rows. Steps are rows of the recursive query, rows returned are rows of the final result.
+
+| program | database | steps | rows returned | wall time |
+|---|---|---:|---:|---:|
+| QR code, 29x29 modules | sqlite | 127,343 | 17 | 1.12 s |
+| QR code, 29x29 modules | postgres | 118,515 | 17 | 1.77 s |
+| raytrace 320x180 | sqlite | 13,273,274 | 181 | 76.1 s |
+| raytrace 64x36 | postgres | 429,581 | 37 | 14.0 s |
+| MPEG-1, 132 frames 128x72 | sqlite | 11,126,268 | 4,752 | 812.6 s (6.2 s per frame) |
+| MPEG-1, 3 frames 128x72 | postgres | 249,307 | 108 | 16.9 s (5.6 s per frame) |
+
+The same queries in the screen recording, on a quieter machine, took 67.2 s for the raytrace and 700.3 s (5.3 s per frame) for the video. Run times on this shared box moved by 10 percent or more between runs.
+
+Postgres runs smaller inputs because it keeps every row of a recursive query until the query ends. The 3 frame decode alone wrote about 9.5 GB of temporary files, so the full clip would need hundreds of GB. SQLite only keeps the current row.
+
+Two things made these practical:
+
+* `--stream`. Normally the `o` column carries everything printed so far, and every step copies it. The decoder prints 3.6 MB, so that would be hopeless. With `--stream` the column holds only what the current step wrote, and the final SELECT collects the pieces from all rows.
+* The memory blob is copied on every step, so its size decides the speed. pl_mpeg with wasi-libc's malloc touched 131 KB, because dlmalloc writes a footer at the end of the 64 KB pages it grabs. A small bump allocator over a static arena and a 4 KB stack keep it under 30 KB, which took a 5 frame test clip from 17.7 to 7.2 seconds per frame. The clip is read through `fd_read`, so its size does not add to the blob either.
 
 ## Quick start
 
@@ -60,7 +143,9 @@ Options that matter most:
 | `--args 1 2 3` | integer arguments baked into the query |
 | `--buffer BUF` | address (a number or the name of an exported global) where an input blob is copied before the call; the function is then called with `(ptr, len)` or `(len)` |
 | `--input-text`, `--input-file` | the input placed in the buffer |
-| `--output int\|stdout\|text\|blob\|hex` | what the final SELECT returns |
+| `--output int\|stdout\|chunks\|text\|blob\|hex` | what the final SELECT returns (`chunks` needs `--stream`: one row per write, with its step number) |
+| `--stream` | keep only the bytes written during each step in the row, so programs that print a lot stay fast (SQLite and Postgres) |
+| `--stdin-text`, `--stdin-file` | bytes the program reads from stdin through WASI `fd_read` |
 | `--function NAME` | wrap the query as a Postgres `LANGUAGE sql` function, a DuckDB macro, or a SQLite view |
 | `--no-bounds-checks` | skip memory bounds checks (faster, not safe) |
 | `--max-steps N` | stop after N steps |
@@ -205,7 +290,7 @@ Constant expressions are folded at compile time. `clz`, `ctz` and `popcnt` use b
 
 **Traps.** Memory bounds, division by zero, integer overflow, failed indirect calls and `unreachable` raise an error from inside the query. The error message contains `wasm trap: ...` (SQLite through a deliberately invalid JSON path, Postgres through a failed cast, DuckDB through `error()`). Trap conditions are checked in the `pc` column, which is evaluated first, so a trap fires before any other column is computed.
 
-**WASI.** `fd_write` is compiled from a small built-in function that appends the bytes of each iovec to `o`. `proc_exit`, `fd_close`, `fd_seek`, `fd_fdstat_get`, `args_*`, `environ_*`, `clock_time_get` and `random_get` have simple stand-ins. Other imports are rejected at compile time with a clear message.
+**WASI.** `fd_write` is compiled from a small built-in function that appends the bytes of each iovec to `o`. With `--stream`, `o` is reset at the start of every step, so each row holds only the bytes written during that step, and the final SELECT concatenates them in step order (or returns them as rows with `--output chunks`). `fd_read` reads from the blob given with `--stdin-text` or `--stdin-file`. That blob lives in a separate, non recursive CTE, so it is not part of the memory each step copies, and an `ip` column remembers how much has been read. `proc_exit`, `fd_close`, `fd_seek`, `fd_fdstat_get`, `args_*`, `environ_*`, `clock_time_get` and `random_get` have simple stand-ins. Other imports are rejected at compile time with a clear message.
 
 ## Benchmarks
 
@@ -263,7 +348,7 @@ Not supported:
 Practical limits:
 
 * Every step copies the touched part of memory into the next row, so performance depends heavily on memory footprint. Link with a small stack placed at the bottom of memory (`-zstack-size=16384 --stack-first`, see `examples/rust/.cargo/config.toml`) and avoid allocators that grab memory above the initial pages.
-* Postgres keeps every row of a recursive query until the query ends, so a long run with a large memory uses a lot of temporary disk space. DuckDB keeps only the latest row (the query uses `USING KEY`).
+* Postgres keeps every row of a recursive query until the query ends, so a long run with a large memory uses a lot of temporary disk space. DuckDB keeps only the latest row (the query uses `USING KEY`), which is also why `--stream` is not available there.
 * Large programs produce large SQL. The printf example is between 1.4 and 2.2 MB of SQL (depending on the database) for 100 KB of wasm.
 * There is no step limit by default. An infinite loop in the program is an infinite query unless you pass `--max-steps`.
 
@@ -277,11 +362,14 @@ Practical limits:
 * control flow: `br_table`, nested loops, early returns, indirect calls with type mismatches, mutual recursion, deep recursion, multi-value calls, globals
 * random programs from a small fuzzer (`tests/fuzz.py`) that mixes arithmetic, loads and stores, branches, loops and calls
 
-`tests/test_programs.py` runs the real programs (SHA-256, base64, CRC32, printf, the Lisp interpreter and gunzip on blobs stored in a table) in each database and compares the output with Python's `hashlib`, `base64`, `zlib`, `gzip` and with wasmtime.
+`tests/test_programs.py` runs the real programs (SHA-256, base64, CRC32, printf, the Lisp interpreter, gunzip on blobs stored in a table, and a rot13 filter that reads stdin) in each database and compares the output with Python's `hashlib`, `base64`, `zlib`, `gzip` and with wasmtime, with and without `--stream`.
+
+`tests/test_wow.py` runs the QR generator on three texts (including non ASCII) and decodes the result with zxing-cpp, renders a 64x36 version of the raytracer, and decodes a 3 frame MPEG-1 clip, and checks each against wasmtime byte for byte.
 
 ```
 python tests/run_tests.py --db sqlite,postgres,duckdb --fuzz 20
 python tests/test_programs.py --db sqlite,postgres,duckdb
+python tests/test_wow.py --db sqlite,postgres --video-db sqlite
 ```
 
 Postgres is reached through the connection string in `WASM2SQL_PG` (for example `host=/tmp user=postgres`). The CI workflow runs both suites against all three databases.
