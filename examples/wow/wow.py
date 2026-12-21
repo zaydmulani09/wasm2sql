@@ -23,9 +23,9 @@ def wasm(name):
     return os.path.join(HERE, name)
 
 
-def chunk_sql(path, export, db, data=None, stdin=None):
+def chunk_sql(path, export, db, data=None, stdin=None, rodata=False):
     m = api.load(path)
-    c = api.compile_module(m, export, db, Options(stream=True))
+    c = api.compile_module(m, export, db, Options(stream=True, rodata=rodata))
     if data is None:
         return build(c, out="chunks", stdin=stdin)
     buf = api.resolve_buffer(m, "BUF")
@@ -43,8 +43,8 @@ class Run:
         self.out_rows = sum(1 for r in rows if r[1] is not None and len(r[1]) > 0)
 
 
-def run(path, export, dbname, data=None, on_row=None, stdin=None):
-    sql = chunk_sql(path, export, dbname, data, stdin)
+def run(path, export, dbname, data=None, on_row=None, stdin=None, rodata=False):
+    sql = chunk_sql(path, export, dbname, data, stdin, rodata)
     db = connect(dbname)
     t = time.perf_counter()
     rows = []

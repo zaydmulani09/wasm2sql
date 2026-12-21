@@ -20,6 +20,8 @@ def common_args(p):
     p.add_argument("--stream", action="store_true",
                    help="keep only the bytes written in each step in the row, so long outputs stay cheap (sqlite, postgres)")
     p.add_argument("--no-bounds-checks", action="store_true", help="skip memory bounds checks (faster)")
+    p.add_argument("--readonly-data", action="store_true",
+                   help="keep the lowest data segment (.rodata) and everything below it out of the per-row memory; writes there trap")
     p.add_argument("--max-pages", type=int, default=None, help="limit memory.grow to this many pages")
     p.add_argument("--max-steps", type=int, default=None, help="stop after this many steps")
     p.add_argument("--stdin-text", help="text the program reads from stdin (WASI fd_read)")
@@ -56,7 +58,7 @@ def parse_value(t, s):
 def opts_from(args):
     if args.output == "chunks" and not args.stream:
         raise ValueError("--output chunks needs --stream")
-    return Options(bounds=not args.no_bounds_checks, max_pages=args.max_pages, stream=args.stream)
+    return Options(bounds=not args.no_bounds_checks, max_pages=args.max_pages, stream=args.stream, rodata=args.readonly_data)
 
 
 def cmd_compile(argv):

@@ -8,6 +8,10 @@ sys.path.insert(0, os.path.join(ROOT, "examples", "wow"))
 
 import wow
 
+PYDIR = os.path.join(ROOT, "examples", "wow", "python")
+sys.path.insert(0, PYDIR)
+LONG = {"mandelbrot.py"}
+
 TEXTS = ["https://github.com/zaydmulani09/wasm2sql", "HELLO SQL", "Ünïcødé and emoji \U0001F600 inside a QR code"]
 
 
@@ -57,10 +61,24 @@ def check_video(db):
     return None
 
 
+def check_python(db, name):
+    import pyql
+    with open(os.path.join(PYDIR, "programs", name), "rb") as f:
+        src = f.read()
+    r = pyql.run(src, db)
+    same, cp = pyql.check(src, r.output)
+    if not same:
+        return "output differs from wasmtime: %r" % r.output[:200]
+    if not cp:
+        return "output differs from CPython: %r" % r.output[:200]
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="sqlite,postgres")
     ap.add_argument("--video-db", default="sqlite")
+    ap.add_argument("--python-db", default="sqlite")
     args = ap.parse_args()
     os.makedirs(wow.OUT, exist_ok=True)
     cases = []
@@ -71,6 +89,13 @@ def main():
     for db in args.video_db.split(","):
         if db:
             cases.append(("mpeg-1 decode, 3 frames", db, lambda db=db: check_video(db)))
+    skip_long = os.environ.get("WASM2SQL_SKIP_LONG", "") not in ("", "0")
+    for db in args.python_db.split(","):
+        if not db:
+            continue
+        for name in sorted(os.listdir(os.path.join(PYDIR, "programs"))):
+            if name.endswith(".py") and not (skip_long and name in LONG):
+                cases.append(("python " + name, db, lambda db=db, name=name: check_python(db, name)))
     fails = 0
     for name, db, fn in cases:
         t = time.time()

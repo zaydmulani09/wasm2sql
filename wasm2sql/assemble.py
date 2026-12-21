@@ -66,6 +66,7 @@ def init_image(c):
         if off + len(b) > len(img):
             img.extend(b"\0" * (off + len(b) - len(img)))
         img[off:off + len(b)] = b
+    img = img[c.ro_hi:]
     while img and img[-1] == 0:
         img.pop()
     if not img:
@@ -173,6 +174,16 @@ def stdin_cte(c, stdin):
     return "w2s_in(w2s_b, w2s_n) AS (SELECT %s, %s), " % (rev, n)
 
 
+def ro_cte(c):
+    d = c.d
+    rev = d.blob_lit(bytes(reversed(c.ro_img)))
+    if d.name == "sqlite":
+        rev = "CAST(X'00' || %s AS BLOB)" % rev
+    elif d.name == "duckdb":
+        rev = "CAST(%s AS BLOB)" % rev
+    return "w2s_ro(w2s_r) AS (SELECT %s), " % rev
+
+
 def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", raw=False, max_steps=None, batch=None,
           source=None, stdin=None):
     d = c.d
@@ -214,8 +225,10 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
             raise ValueError("an input blob needs a buffer address")
         blob = text_to_blob(d, input_sql) if input_kind == "text" else input_sql
         ln = d.blob_len(blob)
-        m0 = d.store(m0, True, ml0, str(buf), ln, reverse_blob(d, blob))
-        ml0 = "%s(%d, %d + %s)" % ("max" if d.name == "sqlite" else "greatest", len(img), buf, ln)
+        if buf < c.ro_hi:
+            raise ValueError("the input buffer is inside read-only data")
+        m0 = d.store(m0, True, ml0, str(buf - c.ro_hi), ln, reverse_blob(d, blob))
+        ml0 = "%s(%d, %d + %s)" % ("max" if d.name == "sqlite" else "greatest", len(img), buf - c.ro_hi, ln)
         if nparams == 2:
             regs[0] = str(buf)
             regs[1] = ln
@@ -265,7 +278,8 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
     where = "pc >= 0" + extra
     multi = batch is not None or source is not None
     key = "w2s_k, " if d.name == "duckdb" or multi else ""
-    head = "WITH RECURSIVE %ss(%s%s)" % (stdin_cte(c, stdin) if c.uses_in else "", key, ", ".join(cols))
+    pre = (stdin_cte(c, stdin) if c.uses_in else "") + (ro_cte(c) if c.ro_hi else "")
+    head = "WITH RECURSIVE %ss(%s%s)" % (pre, key, ", ".join(cols))
     if d.name == "duckdb":
         head += " USING KEY (w2s_k)"
     src = ""
@@ -389,7 +403,7 @@ def function_sql(c, name, buf=None, out="int", input_kind="blob"):
 
 def output_expr(c, out, buf):
     d = c.d
-    rng = d.readrange("m", "ml", str(buf), "r0")
+    rng = d.readrange("m", "ml", str(buf - c.ro_hi), "r0")
     b = reverse_blob(d, rng)
     if out == "text":
         return blob_to_text(d, b)

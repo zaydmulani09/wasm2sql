@@ -158,6 +158,56 @@ LISP_SMALL = b"""(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))
 """
 
 
+CALC = b"1 + 2 * 3\n(4 + 5) * (6 - 1)\n7 / (3 - 3)\n2 * (3 + \n" + b"(" * 150 + b"1" + b")" * 150 + b" + x\n" + b"(" * 210 + b"1\n-8 * -8\n"
+
+
+RO_WAT = """(module
+ (memory 1)
+ (data (i32.const 16) "\\01\\02\\03\\04hello world")
+ (func (export "go") (param $a i32) (result i32)
+   (memory.copy (i32.const 200) (i32.add (i32.const 16) (local.get $a)) (i32.const 4))
+   (i32.store (i32.const 300) (i32.add (i32.load (i32.const 200)) (i32.load (i32.add (local.get $a) (i32.const 16)))))
+   (i32.load (i32.const 300)))
+ (func (export "poke") (param $a i32) (result i32)
+   (i32.store8 (local.get $a) (i32.const 9))
+   (i32.add (i32.load8_u (local.get $a)) (i32.load8_u (i32.const 20)))))
+"""
+
+
+def readonly_case(db):
+    from wasm2sql.compiler import Options
+    import tempfile
+    data = harness.wat2wasm(RO_WAT)
+    nat = Native(data)
+    with tempfile.NamedTemporaryFile(suffix=".wasm", delete=False) as f:
+        f.write(data)
+    try:
+        m = api.load(f.name)
+        got = []
+        want = []
+        for export, arg in (("go", 0), ("go", 4), ("go", 9), ("poke", 100), ("poke", 4000)):
+            c = api.compile_module(m, export, db.name, Options(rodata=True))
+            cols, rows = db.query(build(c, args=[arg], out="int"))
+            got.append(int(rows[0][0]) & 0xFFFFFFFF)
+            want.append(nat.call(export, [arg])[1][0] & 0xFFFFFFFF)
+        c = api.compile_module(m, "poke", db.name, Options(rodata=True))
+        try:
+            db.query(build(c, args=[18], out="int"))
+            got.append("no trap")
+        except Exception as e:
+            got.append("trap" if "write to read-only data" in str(e) else str(e)[:100])
+        want.append("trap")
+        return got == want or (got, want)
+    finally:
+        os.unlink(f.name)
+
+
+def native_sjlj(path, data):
+    sys.path.insert(0, os.path.join(ROOT, "examples", "wow", "python"))
+    import native
+    return native.run_deep(path, data)[0]
+
+
 STDIN_TEXTS = [b"", b"Hello, Database!\n", bytes(range(32, 127)) * 40]
 
 
@@ -182,7 +232,12 @@ def cases(dbname="sqlite"):
     rot = wasm_path("rot13.wasm")
     for t in STDIN_TEXTS if dbname != "duckdb" else STDIN_TEXTS[:2]:
         out.append(("stdin via fd_read, %d bytes" % len(t), lambda db, t=t: run_stdin(db, rot, t), native_stdin(rot, t)))
+    out.append(("read-only data mode", readonly_case, True))
+    out.append(("setjmp/longjmp error recovery", lambda db: run_stdin(db, wasm_path("longjmp.wasm"), CALC),
+                native_sjlj(wasm_path("longjmp.wasm"), CALC)))
     if dbname != "duckdb":
+        out.append(("setjmp/longjmp, streamed", lambda db: run_stdin(db, wasm_path("longjmp.wasm"), CALC, True),
+                    native_sjlj(wasm_path("longjmp.wasm"), CALC)))
         t = STDIN_TEXTS[2]
         out.append(("stdin, streamed stdout", lambda db, t=t: run_stdin(db, rot, t, True), native_stdin(rot, t)))
         out.append(("streamed printf chunks", lambda db: run_stream_chunks(db, wasm_path("hello.wasm")),

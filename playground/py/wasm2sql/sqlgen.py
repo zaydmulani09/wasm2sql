@@ -307,6 +307,15 @@ class SQLite(Dialect):
     def cs_pop(self, cs, k):
         return "json_remove(%s, %s)" % (cs, ", ".join(["'$[#-1]'"] * k))
 
+    def cs_len(self, cs):
+        return "json_array_length(%s)" % cs
+
+    def cs_at(self, cs, i):
+        return "(%s ->> ('$[' || (%s) || ']'))" % (cs, i)
+
+    def cs_trunc(self, cs, k):
+        return "(SELECT json_group_array(value) FROM json_each(%s) WHERE key < (%s))" % (cs, k)
+
 
 class Postgres(Dialect):
     name = "postgres"
@@ -417,6 +426,15 @@ class Postgres(Dialect):
     def cs_pop(self, cs, k):
         return "(%s)[1:cardinality(%s) - %d]" % (cs, cs, k)
 
+    def cs_len(self, cs):
+        return "cardinality(%s)" % cs
+
+    def cs_at(self, cs, i):
+        return "(%s)[(%s) + 1]" % (cs, i)
+
+    def cs_trunc(self, cs, k):
+        return "(%s)[1:(%s)]" % (cs, k)
+
 
 class DuckDB(Dialect):
     name = "duckdb"
@@ -525,6 +543,15 @@ class DuckDB(Dialect):
 
     def cs_pop(self, cs, k):
         return "(%s)[1:-%d]" % (cs, k + 1)
+
+    def cs_len(self, cs):
+        return "len(%s)" % cs
+
+    def cs_at(self, cs, i):
+        return "(%s)[(%s) + 1]" % (cs, i)
+
+    def cs_trunc(self, cs, k):
+        return "(%s)[1:(%s)]" % (cs, k)
 
 
 DIALECTS = {"sqlite": SQLite, "postgres": Postgres, "duckdb": DuckDB}

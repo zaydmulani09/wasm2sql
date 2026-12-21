@@ -9,3 +9,4 @@ examples/*/target/
 node_modules/
 examples/wow/out/
 docs/wow.cast
+examples/wow/python/build-embed/

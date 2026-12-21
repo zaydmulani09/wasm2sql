@@ -89,8 +89,9 @@ TMAX = {"sqlite": 6000, "postgres": 6000, "duckdb": 2000}
 
 class Options:
     def __init__(self, tmax=None, dmax=150, hmax=4, ttot=40000, maxi=400, bounds=True, max_pages=None, pdmax=None,
-                 dup=0.25, stream=False):
+                 dup=0.25, stream=False, rodata=False):
         self.stream = stream
+        self.rodata = rodata
         self.dup = dup
         self.pdmax = pdmax
         self.tmax = tmax
@@ -165,6 +166,19 @@ class Compiler:
             self.max_pages = min(self.max_pages, self.opts.max_pages)
         self.ms_const = self.max_pages == self.init_pages
         self.pdmax = self.opts.pdmax or PDMAX[dialect]
+        self.ro_hi = 0
+        self.ro_img = b""
+        if self.opts.rodata:
+            segs = [x for x in module.datas if x["mode"] == "active"]
+            if not segs:
+                raise CompileError("--readonly-data needs a data segment")
+            first = min(segs, key=lambda x: x["offset"])
+            self.ro_hi = first["offset"] + len(first["bytes"])
+            img = bytearray(self.ro_hi)
+            img[first["offset"]:self.ro_hi] = first["bytes"]
+            self.ro_img = bytes(img)
+            if not self.opts.pdmax:
+                self.pdmax -= 2
         if self.opts.tmax is None:
             self.opts.tmax = TMAX[dialect]
 
@@ -944,7 +958,7 @@ class Compiler:
             ptr = self.pop()
             self.uses_out = True
             self.bounds(ptr, ln)
-            chunk = d.readrange(st.m.sql, st.ml.sql, d.ival(ptr), d.ival(ln))
+            chunk = self.mem_range(st.m, st.ml, ptr, ln)
             if self.opts.stream and st.out.sql == d.blob_lit(b""):
                 st.out = self.track(d.mk(chunk, [st.m, st.ml, ptr, ln], blob=True))
             else:
@@ -962,9 +976,11 @@ class Compiler:
             avail = self.track(d.mk("%s(%s, %s - %s)" % (lo, d.ival(ln), inn, st.ip.sql), [ln, st.ip]))
             chunk = d.readrange(inb, inn, st.ip.sql, avail.sql)
             mcol = st.m.col is not None
-            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(ptr), avail.sql, chunk)
-            st.m = self.track(d.mk(newm, [st.m, st.ml, ptr, avail, st.ip], heavy=1, blob=True))
-            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(ptr), avail.sql)), [st.ml, ptr, avail]))
+            self.ro_guard(ptr)
+            pp = self.phys(ptr)
+            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(pp), avail.sql, chunk)
+            st.m = self.track(d.mk(newm, [st.m, st.ml, pp, avail, st.ip], heavy=1, blob=True))
+            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(pp), avail.sql)), [st.ml, pp, avail]))
             st.ip = self.track(d.mk("(%s + %s)" % (st.ip.sql, avail.sql), [st.ip, avail]))
             st.stores.append(None)
             self.push(avail)
@@ -989,9 +1005,11 @@ class Compiler:
             self.bounds(dst, n)
             vv = self.binop32("and", val, d.const(255))
             mcol = st.m.col is not None
-            newm = d.fill(st.m.sql, mcol, st.ml.sql, d.ival(dst), d.ival(n), d.ival(vv))
-            st.m = self.track(d.mk(newm, [st.m, st.ml, dst, n, vv], heavy=1, blob=True))
-            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(dst), d.ival(n))), [st.ml, dst, n]))
+            self.ro_guard(dst)
+            pd = self.phys(dst)
+            newm = d.fill(st.m.sql, mcol, st.ml.sql, d.ival(pd), d.ival(n), d.ival(vv))
+            st.m = self.track(d.mk(newm, [st.m, st.ml, pd, n, vv], heavy=1, blob=True))
+            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(pd), d.ival(n))), [st.ml, pd, n]))
             st.stores.append(None)
             return None
         if op == "memory.copy":
@@ -1000,11 +1018,13 @@ class Compiler:
             dst = self.pop()
             self.bounds(src, n)
             self.bounds(dst, n)
-            chunk = d.readrange(st.m.sql, st.ml.sql, d.ival(src), d.ival(n))
+            chunk = self.mem_range(st.m, st.ml, src, n)
             mcol = st.m.col is not None
-            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(dst), d.ival(n), chunk)
-            st.m = self.track(d.mk(newm, [st.m, st.ml, dst, n, src, st.m], heavy=1, blob=True))
-            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(dst), d.ival(n))), [st.ml, dst, n]))
+            self.ro_guard(dst)
+            pd = self.phys(dst)
+            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(pd), d.ival(n), chunk)
+            st.m = self.track(d.mk(newm, [st.m, st.ml, pd, n, src, st.m], heavy=1, blob=True))
+            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(pd), d.ival(n))), [st.ml, pd, n]))
             st.stores.append(None)
             return None
         if op == "memory.init":
@@ -1018,9 +1038,11 @@ class Compiler:
             lit = d.blob_lit(bytes(reversed(data)))
             chunk = d.readrange(lit, str(len(data)), d.ival(src), d.ival(n))
             mcol = st.m.col is not None
-            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(dst), d.ival(n), chunk)
-            st.m = self.track(d.mk(newm, [st.m, st.ml, dst, n, src], heavy=1, blob=True))
-            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(dst), d.ival(n))), [st.ml, dst, n]))
+            self.ro_guard(dst)
+            pd = self.phys(dst)
+            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(pd), d.ival(n), chunk)
+            st.m = self.track(d.mk(newm, [st.m, st.ml, pd, n, src], heavy=1, blob=True))
+            st.ml = self.track(d.mk(d.gt0max(st.ml.sql, "%s + %s" % (d.ival(pd), d.ival(n))), [st.ml, pd, n]))
             st.stores.append(None)
             return None
         if op == "data.drop":
@@ -1075,6 +1097,50 @@ class Compiler:
         self.float_ops.add(op)
         return None
 
+    def phys(self, ea):
+        d = self.d
+        if not self.ro_hi:
+            return ea
+        if ea.const is not None:
+            return d.const(ea.const - self.ro_hi)
+        return d.mk("(%s - %d)" % (d.ival(ea), self.ro_hi), [ea])
+
+    def ro_guard(self, ea):
+        if not self.ro_hi:
+            return
+        d = self.d
+        if ea.const is not None:
+            if ea.const < self.ro_hi:
+                self.guard(d.const(1), "write to read-only data")
+            return
+        self.guard(d.mk("(%s < %d)" % (d.ival(ea), self.ro_hi), [ea], isbool=True), "write to read-only data")
+
+    def ro_src(self):
+        return "(SELECT w2s_r FROM w2s_ro)"
+
+    def mem_load(self, m, ml, ea, nb):
+        d = self.d
+        if not self.ro_hi:
+            return d.mk(d.load(m.sql, ml.sql, d.ival(ea), nb), [m, ml, ea, ea])
+        if ea.const is not None:
+            if ea.const + nb <= self.ro_hi:
+                return d.const(int.from_bytes(self.ro_img[ea.const:ea.const + nb], "little"))
+            if ea.const >= self.ro_hi:
+                return d.mk(d.load(m.sql, ml.sql, str(ea.const - self.ro_hi), nb), [m, ml])
+        p = self.phys(ea)
+        ro = d.load(self.ro_src(), str(self.ro_hi), d.ival(ea), nb)
+        rw = d.load(m.sql, ml.sql, d.ival(p), nb)
+        return d.mk("(CASE WHEN %s < %d THEN %s ELSE %s END)" % (d.ival(ea), self.ro_hi, ro, rw), [m, ml, ea, ea, p, p], heavy=1)
+
+    def mem_range(self, m, ml, ptr, ln):
+        d = self.d
+        if not self.ro_hi:
+            return d.readrange(m.sql, ml.sql, d.ival(ptr), d.ival(ln))
+        p = self.phys(ptr)
+        ro = d.readrange(self.ro_src(), str(self.ro_hi), d.ival(ptr), d.ival(ln))
+        rw = d.readrange(m.sql, ml.sql, d.ival(p), d.ival(ln))
+        return "(CASE WHEN %s < %d THEN %s ELSE %s END)" % (d.ival(ptr), self.ro_hi, ro, rw)
+
     def bounds(self, addr, n):
         if not self.opts.bounds or not self.has_mem:
             return
@@ -1116,13 +1182,15 @@ class Compiler:
                 vm = val
             byts = d.hexbytes(d.ival(vm), nb)
             mcol = st.m.col is not None
-            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(ea), nb, byts)
+            self.ro_guard(ea)
+            pa = self.phys(ea)
+            newm = d.store(st.m.sql, mcol, st.ml.sql, d.ival(pa), nb, byts)
             prev = (st.m, st.ml)
-            st.m = self.track(d.mk(newm, [st.m, st.ml, ea, vm], heavy=1, blob=True))
-            if ea.const is not None:
-                nml = d.const(max(ea.const + nb, st.ml.const)) if st.ml.const is not None else d.mk(d.gt0max(st.ml.sql, str(ea.const + nb)), [st.ml])
+            st.m = self.track(d.mk(newm, [st.m, st.ml, pa, vm], heavy=1, blob=True))
+            if pa.const is not None:
+                nml = d.const(max(pa.const + nb, st.ml.const)) if st.ml.const is not None else d.mk(d.gt0max(st.ml.sql, str(pa.const + nb)), [st.ml])
             else:
-                nml = d.mk(d.gt0max(st.ml.sql, "%s + %d" % (d.ival(ea), nb)), [st.ml, ea])
+                nml = d.mk(d.gt0max(st.ml.sql, "%s + %d" % (d.ival(pa), nb)), [st.ml, pa])
             st.ml = self.track(nml)
             st.stores.append((key, eoff, nb, vm, prev))
             return None
@@ -1145,7 +1213,7 @@ class Compiler:
         if fwd is not None:
             raw = fwd
         else:
-            raw = d.mk(d.load(m.sql, ml.sql, d.ival(ea), nb), [m, ml, ea, ea])
+            raw = self.mem_load(m, ml, ea, nb)
         self.push(self.extend_load(ty, name, raw, nb))
         return None
 
