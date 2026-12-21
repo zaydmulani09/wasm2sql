@@ -93,8 +93,17 @@ def stream_agg(d, x):
     return "coalesce(string_agg(CASE WHEN length(o) > 0 THEN %s END, ''::bytea ORDER BY n), ''::bytea)" % x
 
 
+def sqlite_case(lo, arms, dflt, leaf=8, depth=1):
+    base = "pc - %d" % lo if lo else "pc"
+    if len(arms) <= leaf or depth <= 0:
+        return "CASE %s %s ELSE %s END" % (base, " ".join("WHEN %d THEN %s" % (k - lo, e) for k, e in arms), dflt)
+    mid = len(arms) // 2
+    return "CASE WHEN %s < %d THEN %s ELSE %s END" % (
+        base, arms[mid][0] - lo, sqlite_case(lo, arms[:mid], dflt, leaf, depth - 1), sqlite_case(lo, arms[mid:], dflt, leaf, depth - 1))
+
+
 def sqlite_groups(cols, per, nseg, odef="o"):
-    size = max(8, -(-nseg // 400))
+    size = max(8, -(-nseg // 100))
     bycol = {col: dict(per.get(col, [])) for col in cols}
     groups = []
     for lo in range(0, nseg, size):
@@ -111,7 +120,7 @@ def sqlite_groups(cols, per, nseg, odef="o"):
             elif len(arms) == hi - lo == 1:
                 exprs.append(arms[0][1])
             else:
-                exprs.append("CASE pc %s ELSE %s END" % (" ".join("WHEN %d THEN %s" % a for a in arms), dflt))
+                exprs.append(sqlite_case(lo, arms, dflt))
         groups.append((lo, hi, exprs))
     return groups
 
@@ -123,6 +132,8 @@ def columns(c):
     cols.append("o")
     if c.uses_in:
         cols.append("ip")
+    if c.uses_sjlj:
+        cols.append("jt")
     cols += ["g%d" % g for g in c.mutglobals]
     cols += ["r%d" % i for i in range(c.nregs)]
     return cols
@@ -229,6 +240,7 @@ def build(c, args=(), input_sql=None, input_kind="blob", buf=None, out="int", ra
         "ms": str(c.init_pages),
         "o": d.blob_lit(b""),
         "ip": "0",
+        "jt": "0",
     }
     for g in c.mutglobals:
         gv = c.mod.globals[g]["init"]

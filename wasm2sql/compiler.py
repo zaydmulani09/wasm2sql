@@ -62,7 +62,7 @@ class Seg:
 
 
 class State:
-    __slots__ = ("locals", "stack", "glob", "m", "ml", "ms", "out", "ip", "cs", "events", "stores", "ninstr", "dirty")
+    __slots__ = ("locals", "stack", "glob", "m", "ml", "ms", "out", "ip", "jt", "cs", "events", "stores", "ninstr", "dirty")
 
     def copy(self):
         s = State()
@@ -74,6 +74,7 @@ class State:
         s.ms = self.ms
         s.out = self.out
         s.ip = self.ip
+        s.jt = self.jt
         s.cs = self.cs
         s.events = list(self.events)
         s.stores = list(self.stores)
@@ -82,7 +83,7 @@ class State:
         return s
 
 
-PDMAX = {"sqlite": 22, "postgres": 400, "duckdb": 150}
+PDMAX = {"sqlite": 17, "postgres": 400, "duckdb": 150}
 TMAX = {"sqlite": 6000, "postgres": 6000, "duckdb": 2000}
 
 
@@ -145,6 +146,12 @@ class Compiler:
         self.float_ops = set()
         self.uses_out = False
         self.uses_in = False
+        self.uses_sjlj = False
+        spx = module.exports.get("__stack_pointer")
+        if spx is not None and spx[0] == "global" and spx[1] in self.mutglobals:
+            self.spg = spx[1]
+        else:
+            self.spg = self.mutglobals[0] if self.mutglobals else None
         mem = module.mems[0] if module.mems else None
         self.has_mem = mem is not None
         if mem is not None:
@@ -165,6 +172,10 @@ class Compiler:
         if idx in self.fns:
             return self.fns[idx]
         f = self.mod.funcs[idx]
+        if f.import_ is not None and f.import_[0] == "env" and (f.import_[1].startswith("invoke_") or f.import_[1] == "emscripten_longjmp"):
+            fn = Fn(idx, "%s.%s" % f.import_, f.params, f.results, [], self.sjlj_body(f), True)
+            self.fns[idx] = fn
+            return fn
         if f.import_ is not None:
             syn = synthesize(f.import_[0], f.import_[1], f.params, f.results)
             if syn is None:
@@ -175,6 +186,32 @@ class Compiler:
             fn = Fn(idx, f.name or "f%d" % idx, f.params, f.results, f.locals, f.body)
         self.fns[idx] = fn
         return fn
+
+    def sjlj_body(self, f):
+        self.uses_sjlj = True
+        if f.import_[1] == "emscripten_longjmp":
+            exp = self.mod.exports.get("setThrew")
+            if exp is None or exp[0] != "func":
+                raise CompileError("emscripten_longjmp needs the module to export setThrew")
+            if list(f.params) != ["i32", "i32"]:
+                raise CompileError("emscripten_longjmp must take (i32, i32)")
+            return [("local.get", 0), ("local.get", 1), ("i32.const", 1), ("local.get", 1), ("select",),
+                    ("call", exp[1]), ("@unwind",), ("end",)]
+        if not f.params or f.params[0] != "i32":
+            raise CompileError("%s must take a table index first" % f.import_[1])
+        sig = (list(f.params[1:]), list(f.results))
+        tidx = None
+        for i, t in enumerate(self.mod.types):
+            if (list(t[0]), list(t[1])) == sig:
+                tidx = i
+                break
+        if tidx is None:
+            self.mod.types.append((tuple(sig[0]), tuple(sig[1])))
+            tidx = len(self.mod.types) - 1
+        body = [("@jenter",)]
+        body += [("local.get", i) for i in range(1, len(f.params))]
+        body += [("local.get", 0), ("call_indirect", tidx, 0), ("@jleave",), ("end",)]
+        return body
 
     def table_funcs(self):
         out = []
@@ -248,7 +285,7 @@ class Compiler:
             return 0, 1
         if op in ("local.set", "global.set", "drop", "br_if", "@halt"):
             return 1, 0
-        if op in ("local.tee", "nop", "data.drop", "elem.drop"):
+        if op in ("local.tee", "nop", "data.drop", "elem.drop", "@jenter", "@jleave", "@unwind"):
             return 0, 0
         if op == "select":
             return 3, 1
@@ -328,7 +365,7 @@ class Compiler:
                     if t is not None:
                         ts.add(t)
                 succ[i] = sorted(ts)
-            elif op in ("return", "unreachable", "@halt"):
+            elif op in ("return", "unreachable", "@halt", "@unwind"):
                 succ[i] = []
             else:
                 succ[i] = nxt
@@ -405,6 +442,7 @@ class Compiler:
         st.ms = d.const(self.init_pages) if self.ms_const else d.col("ms")
         st.out = d.mk(d.blob_lit(b""), [], blob=True) if self.opts.stream else d.col("o", blob=True)
         st.ip = d.col("ip")
+        st.jt = d.col("jt")
         st.cs = d.col("cs")
         st.events = []
         st.stores = []
@@ -452,7 +490,7 @@ class Compiler:
                 continue
             if dead:
                 continue
-            if op in ("br", "br_table", "return", "unreachable", "@halt"):
+            if op in ("br", "br_table", "return", "unreachable", "@halt", "@unwind"):
                 dead = True
                 continue
             pops, pushes = self.effect(ins)
@@ -626,6 +664,7 @@ class Compiler:
             a["ms"] = st.ms
         a["o"] = st.out
         a["ip"] = st.ip
+        a["jt"] = st.jt
         if "cs" not in skip:
             a["cs"] = st.cs
 
@@ -879,6 +918,27 @@ class Compiler:
             self.guard(bad, "indirect call")
             self.do_call(pos, len(p), len(r), d.mk(pcsql, [idx]), cb, [])
             return True
+        if op == "@jenter":
+            sp = st.glob[self.spg] if self.spg is not None else d.const(0)
+            st.cs = self.track(d.mk(d.cs_push(st.cs.sql, [st.jt.sql, d.ival(sp)]), [st.cs, st.jt, sp]))
+            st.jt = self.track(d.mk(d.cs_len(st.cs.sql), [st.cs]))
+            return None
+        if op == "@jleave":
+            cs0 = st.cs
+            st.jt = self.track(d.mk(d.cs_get(cs0.sql, 1), [cs0]))
+            st.cs = self.track(d.mk(d.cs_pop(cs0.sql, 2), [cs0]))
+            return None
+        if op == "@unwind":
+            none = d.mk("(%s = 0)" % st.jt.sql, [st.jt], isbool=True)
+            self.guard(none, "longjmp without a matching setjmp")
+            a = {}
+            self.common(a)
+            if self.spg is not None:
+                a["g%d" % self.spg] = self.track(d.mk(d.cs_at(st.cs.sql, "%s - 1" % st.jt.sql), [st.cs, st.jt]))
+            a["cs"] = self.track(d.mk(d.cs_trunc(st.cs.sql, "%s + 1" % st.jt.sql), [st.cs, st.jt]))
+            a["pc"] = d.mk(d.cs_at(st.cs.sql, st.jt.sql), [st.cs, st.jt])
+            self.finish(a)
+            return True
         if op == "@out":
             ln = self.pop()
             ptr = self.pop()
@@ -1129,6 +1189,8 @@ class Compiler:
                 a[self.reg(ri)] = v
         for j, v in enumerate(args):
             a[self.reg(j)] = v
+        if fn.synthetic and fn.name.startswith("env.invoke_") and saved:
+            raise CompileError("internal: %s keeps values across its call" % fn.name)
         ckey = (fn.idx, ("cont", pos))
         fresh = ckey not in self.segkeys
         cont = self.seg(fn, ("cont", pos), pos + 1, "cont")
