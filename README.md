@@ -138,6 +138,29 @@ $ wasm2sql run examples/wasm/lisp.wasm -e run --buffer BUF --output stdout --db 
 
 A short generated query you can read in full is in `examples/sql/fact_postgres.sql`.
 
+## Playground
+
+`playground/` is a static page that runs the whole thing in a browser. Pick one of the bundled modules (SHA-256, base64, CRC-32, the printf program, the Lisp interpreter, gunzip, Fibonacci) or upload your own `.wasm`, choose the export and its input, and press Compile. The compiler from this repository runs unchanged in Python through Pyodide, and the generated SQL shows up with its size, line count, machine states and registers. Run executes the query in the official SQLite WebAssembly build and shows the result, the number of steps and the time, next to the same module run by the browser's own WebAssembly engine, so you can see that both agree.
+
+There is no server and no build step. Serve the folder with any static file server and open it:
+
+```
+cd playground
+python3 -m http.server 8000
+```
+
+Pyodide is loaded from jsDelivr. SQLite is vendored in `playground/vendor/sqlite`. The page uses one module worker for both engines, so a long query never freezes the page, and Stop cancels it. `node playground/build.mjs` copies the compiler sources and the example modules into the folder; run it after changing the compiler (a test fails when the copies are stale). `vercel.json` deploys the folder as a static site.
+
+Tests:
+
+```
+cd playground
+npm install
+npm test
+```
+
+`test/compile.test.mjs` loads the compiler with the `pyodide` npm package and SQLite with `@sqlite.org/sqlite-wasm` in Node, and checks that every bundled example gives the same result in SQLite as in native WebAssembly (and as Node's `crypto` and `zlib` where that applies), plus i64 arguments, traps and error messages. `test/dom.test.mjs` loads the page itself in jsdom with the real worker, clicks Compile and Run for each example and checks the verdict. `npm run e2e` drives Chromium through Playwright, does the same for every example and saves screenshots to `playground/screenshots`.
+
 ## How it works
 
 The generated query has this shape:

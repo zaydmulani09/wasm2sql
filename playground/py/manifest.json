@@ -1,0 +1,16 @@
+{
+ "files": [
+  "__init__.py",
+  "__main__.py",
+  "api.py",
+  "assemble.py",
+  "compiler.py",
+  "fold.py",
+  "runner.py",
+  "softfloat.py",
+  "softfloat.wasm",
+  "sqlgen.py",
+  "wasi.py",
+  "wasm.py"
+ ]
+}
